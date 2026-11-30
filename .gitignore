@@ -7,5 +7,6 @@ local.properties
 fatal.txt
 _*.jpg
 *.png
+!app/src/main/res/mipmap-*/ic_launcher*.png
 
 __pycache__/
