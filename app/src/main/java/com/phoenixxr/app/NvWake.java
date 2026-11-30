@@ -108,16 +108,30 @@ public final class NvWake {
         }
     }
 
-    /** assets 里的模型先落到应用目录：文件模式在电脑上验过，asset 模式在这个 JNI 版本上卡死 */
+    /**
+     * assets 里的模型先落到应用目录：文件模式在电脑上验过，asset 模式在这个 JNI 版本上卡死。
+     * <p>
+     * 拷贝必须原子、必须校验长度：ORT 读到半截模型抛的是 C++ 异常，Java 拦不住，进程直接 abort。
+     * 而进程被杀时正好在拷贝中，就会留下半截文件——所以要写 .tmp 再改名，并且长度对不上就重拷。
+     */
     private File ensureModels() throws Exception {
         File dir = new File(ctx.getFilesDir(), "kws");
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("建不了 " + dir);
         String[] names = {"encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt", "keywords.txt"};
         for (String n : names) {
             File f = new File(dir, n);
-            if (f.length() > 0) continue;
+            InputStream probe = ctx.getAssets().open("kws/" + n);
+            long want;
+            try {
+                want = probe.available();          // 解压后的完整长度，压缩/不压缩都对
+            } finally {
+                try { probe.close(); } catch (Throwable ignored) { }
+            }
+            if (f.length() == want) continue;
+            File tmp = new File(dir, n + ".tmp");
+            if (tmp.exists() && !tmp.delete()) throw new IOException("删不掉 " + tmp);
             InputStream in = ctx.getAssets().open("kws/" + n);
-            OutputStream os = new FileOutputStream(f);
+            OutputStream os = new FileOutputStream(tmp);
             try {
                 byte[] b = new byte[1 << 16];
                 int r;
@@ -126,6 +140,9 @@ public final class NvWake {
                 try { in.close(); } catch (Throwable ignored) { }
                 try { os.close(); } catch (Throwable ignored) { }
             }
+            if (tmp.length() != want) throw new IOException(n + " 拷贝不完整 " + tmp.length() + "/" + want);
+            if (!tmp.renameTo(f) && !(f.delete() && tmp.renameTo(f)))
+                throw new IOException("改名失败 " + tmp);
         }
         return dir;
     }
