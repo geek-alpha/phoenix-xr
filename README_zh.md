@@ -1,4 +1,4 @@
-# PhoenixXR 中文化说明
+# Phoenix XR 中文化说明
 
 改的是原始克隆仓库 `D:\AI\phoenix-xr`，未提交 git。改前状态可用 `git checkout -- .` 全部还原。
 

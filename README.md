@@ -1,8 +1,8 @@
-# PhoenixXR
+# Phoenix XR
 
 Turn your Android phone into a mixed-reality headset. Put the phone in a VR Box / Cardboard-style viewer and use your bare hands. The camera shows your room, and windows float in it.
 
-PhoenixXR is a native Android app (Java, OpenGL ES 2). It is built to run on low-end phones, so it keeps the picture smooth first and pretty second.
+Phoenix XR is a native Android app (Java, OpenGL ES 2). It is built to run on low-end phones, so it keeps the picture smooth first and pretty second.
 
 ## What it does
 
