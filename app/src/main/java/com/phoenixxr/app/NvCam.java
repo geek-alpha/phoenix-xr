@@ -477,6 +477,7 @@ public class NvCam {
     public volatile int roiState = 0;              // 0 = whole picture, 1 = a cut-out box was used, 2 = the cut failed
     private int roiAlt = 0;                        // counts the looks, so every third one can go to the whole picture and find the second hand
     public volatile float hFov = 1.15f;           // horizontal field of view of the camera, radians
+    private int arW = 0, arH = 0;                 // AR 那条腿的相机图尺寸（变了就重新告诉渲染）
     public volatile float dbgFovCam = 0f, dbgFovUse = 0f, dbgWinZoom = 0f;   // what the renderer is actually drawing with (the view it is told to use is not the same thing)
     public volatile NvMotion motion;
     /** one line per second into the app's own files folder: the phone's logcat does not show this app's lines, and the numbers are what says whether the
@@ -832,7 +833,48 @@ public class NvCam {
         try {
             img = r.acquireLatestImage();
             if (img == null) return;
-            long now = System.nanoTime() / 1000000L;
+            process(img, System.nanoTime() / 1000000L);
+        } catch (Throwable t) {
+            if (img != null) try { img.close(); } catch (Throwable ignored) { }
+            detBusy.set(false);
+        }
+    }
+
+    /** AR 那条腿：图是 GL 线程抓的，但转位图/跑模型很重，不能占渲染线程——丢回 nv-cam 线程 */
+    public void processArAsync(Image img, long now) {
+        if (img == null) return;
+        Handler hh = h;
+        if (hh == null) { try { img.close(); } catch (Throwable ignored) { } return; }
+        try {
+            int w = img.getWidth(), hgt = img.getHeight();
+            if (w != arW || hgt != arH) {
+                arW = w; arH = hgt;
+                lis.onImageSize(w, hgt, false);       // ARCore 已经把相机图按显示方向裁切/旋正了
+                if (hands != null) hands.hFovDeg = (float) Math.toDegrees(hFov);
+            }
+        } catch (Throwable ignored) { }
+        try { hh.post(() -> processAr(img, now)); } catch (Throwable t) { try { img.close(); } catch (Throwable ignored) { } }
+    }
+
+    /** AR 那条腿：相机被 ARCore 占着，图从 acquireCameraImage 来，走同一套处理（用完由 process 关掉） */
+    public void processAr(Image img, long now) {
+        if (img == null) return;
+        if (!running) { try { img.close(); } catch (Throwable ignored) { } return; }
+        process(img, now);
+    }
+
+    /** 只准备线程：相机由 ARCore 开，这里不再 open */
+    public void startAr() {
+        stop();
+        running = true;
+        detEx = Executors.newSingleThreadExecutor();
+        ht = new HandlerThread("nv-cam");
+        ht.start();
+        h = new Handler(ht.getLooper());
+    }
+
+    private void process(Image img, long now) {
+        try {
             camCount++;
             if ((camCount & 15) == 0) applyRotation();                 // also checked now and then, in case the system did not tell us
             if (camT0 == 0) camT0 = now;

@@ -43,6 +43,9 @@
         android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
 
+        <!-- ARCore 可选：装了 AR 服务的机器走真 6DoF，没装的退回单目估计（required 会让不支持的应用商店/设备直接装不上） -->
+        <meta-data android:name="com.google.ar.core" android:value="optional" />
+
         <!-- SHIZUKU-BEGIN -->
         <provider
             android:name="rikka.shizuku.ShizukuProvider"

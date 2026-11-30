@@ -45,4 +45,5 @@ dependencies {
     implementation 'androidx.webkit:webkit:1.10.0'
     implementation 'com.google.mediapipe:tasks-vision:0.10.14'   // native hand model (NativeHands)
     implementation 'org.tensorflow:tensorflow-lite:2.16.1'        // NvYolo: 自己跑 YOLO11n 的 tflite（MediaPipe 只给了 so，没给 Java 运行时）
+    implementation 'com.google.ar:core:1.57.0'                    // 真 MR 的位姿源：ARCore 的 VIO 给真尺度 6DoF + 平面 + 深度（单目估计只能给假尺度）
 }

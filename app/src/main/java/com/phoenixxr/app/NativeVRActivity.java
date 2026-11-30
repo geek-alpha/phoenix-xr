@@ -395,9 +395,11 @@ public class NativeVRActivity extends Activity implements VRRenderer.Host, NvCam
         motion = new NvMotion();
         motion.rot = () -> rend.rotCopy();
         cam.motion = motion;
+        rend.pose = new NvPoseMotion(motion);
         rend.motion = motion;
         loadPrefs();
         bootWebsOn = getSharedPreferences("phoenixxr_native", MODE_PRIVATE).getBoolean("bootWebs", true);
+        mrOn = getSharedPreferences("phoenixxr_native", MODE_PRIVATE).getBoolean("mrOn", true);
         try { NvShizuku.init(); } catch (Throwable ignored) { }
         // Shizuku is running but this app is not allowed yet: ask once, so an app opened from the menu goes into a floating window
         ui.postDelayed(() -> { try { if (NvShizuku.alive() && !NvShizuku.granted()) NvShizuku.request(); } catch (Throwable ignored) { } }, 1500);
@@ -1115,6 +1117,12 @@ public class NativeVRActivity extends Activity implements VRRenderer.Host, NvCam
         s.toggle("👁", "摄像头辅助防横向漂移 (试验功能 — 默认关闭：近景会把手抖误判成旋转)", () -> vis.on, () -> { vis.on = !vis.on; motion.visOn = vis.on; });
         s.toggle("🧭", "指南针辅助修正朝向（防止画面漂移）", () -> compass, () -> compass = !compass);
         s.action("📍", "把窗口摆到面前", "重新居中", () -> rend.recenter = true);
+        s.cycle("🛰", "MR 核心（真 6DoF 位姿）", () -> mrOn ? (ar != null ? "开 · " + ar.describe() : "开 · 未启动" + (arErr.isEmpty() ? "" : "：" + arErr)) : "关（单目估计，会漂）"
+                + (NvArProbe.usable(NativeVRActivity.this) ? "" : " | 本机不支持"), () -> { });
+        s.action("🛰", "切换 MR 核心", mrOn ? "当前：开（要重启 App 生效）" : "当前：关（要重启 App 生效）", () -> {
+            mrOn = !mrOn;
+            getSharedPreferences("phoenixxr_native", MODE_PRIVATE).edit().putBoolean("mrOn", mrOn).apply();
+        });
         s.cycle("🚶", "可绕场行走", () -> motion.enabled ? (motion.err.isEmpty() ? String.format("开 %.1f,%.1f 米", motion.px, motion.py) : "错误") : "关", () -> {
             motion.enabled = !motion.enabled;
             motion.reset();
@@ -1298,6 +1306,11 @@ public class NativeVRActivity extends Activity implements VRRenderer.Host, NvCam
         } catch (Throwable ignored) { }
         lastSaved = snapPrefs();
     }
+
+    private NvPoseAr ar;
+    private boolean mrOn = true;
+    private volatile String arErr = "";
+    private volatile int arPlanes = 0;
 
     private void savePrefsNow() {
         try {
@@ -2057,6 +2070,8 @@ public class NativeVRActivity extends Activity implements VRRenderer.Host, NvCam
         voiceResume = voice != null && voice.isOn() && !voice.once();
         if (voice != null) voice.stop();
         cam.stop();
+        try { if (ar != null) ar.stop(); } catch (Throwable ignored) { }
+        ar = null; if (rend != null) rend.ar = null;
         if (eye != null) eye.stop();
         gl.onPause();
         super.onPause();
@@ -2077,7 +2092,28 @@ public class NativeVRActivity extends Activity implements VRRenderer.Host, NvCam
 
     // called on the drawing thread when a new camera texture exists
     @Override public void onCamSurface(SurfaceTexture st) {
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) { cam.start(st); if (eye != null) eye.start(); }
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return;
+        try { rend.dispRot = getWindowManager().getDefaultDisplay().getRotation(); } catch (Throwable ignored) { }
+        if (eye != null) eye.start();
+        if (mrOn && startAr()) return;
+        cam.start(st);
+    }
+
+    /** 开 AR 那条腿；起不来就当场退回单目，绝不空转 */
+    private boolean startAr() {
+        try {
+            NvPoseAr a = new NvPoseAr();
+            boolean ok = a.start(this, rend.camTexId, new NvPoseAr.Sink() {
+                @Override public void onArImage(android.media.Image img, long ts) { cam.processArAsync(img, ts); }
+                @Override public void onArPlaneCount(int n) { arPlanes = n; }
+            });
+            if (!ok) { arErr = a.error(); ar = null; rend.ar = null; return false; }
+            ar = a; rend.ar = a; rend.pose = a; cam.startAr(); arErr = "";
+            return true;
+        } catch (Throwable t) {
+            arErr = String.valueOf(t); ar = null; rend.ar = null;
+            return false;
+        }
     }
 
     @Override public void onImageSize(int w, int h, boolean rot180) { rend.setImage(w, h, rot180); }

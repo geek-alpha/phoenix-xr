@@ -130,6 +130,11 @@ public class VRRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFram
     /** once per picture: carry the last two readings on to this moment, so the view turns smoothly even if the sensor is slower than the screen */
     private float[] rvSm = null;
     private void updateView() {
+        NvPoseAr a = ar;
+        if (a != null && a.isOn() && a.tracked()) {
+            float[] v = a.view();
+            if (v != null) { float[] c = v.clone(); rotView = c; rvSm = c; return; }   // ARCore 给的就是真位姿：不再预测、不再平滑
+        }
         float[] r1 = rotNow; long t1 = tLast;
         long now = System.nanoTime();
         if (r1 == null) return;
@@ -185,6 +190,28 @@ public class VRRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFram
     }
     public float[] rotCopy() { return rotNow; }
     public volatile NvMotion motion;
+    /** 位姿源（真 MR 的地基）。现在挂的是单目估计那条腿，ARCore 那条腿接上后换实现即可，渲染不用改。 */
+    public volatile NvPose pose;
+    /** AR 那条腿。非空且在跑时，位姿/相机图/贴图坐标全走它 */
+    public volatile NvPoseAr ar;
+    /** 相机纹理 id（AR 那条腿要把图像写进这张纹理，而不是走 SurfaceTexture） */
+    public volatile int camTexId = 0;
+    /** display rotation（Surface.ROTATION_*），ARCore 要它才能把相机图摆正 */
+    public volatile int dispRot = 0;
+    private final float[] arM3 = new float[9];
+    /** NvPoseAr 给的 6 个数（列主序的 2x3：两列 + 平移）补成 shader 要的 mat3 */
+    private float[] arMatrix(float[] u) {
+        if (u == null || u.length < 6) {
+            arM3[0] = 1f; arM3[1] = 0f; arM3[2] = 0f;
+            arM3[3] = 0f; arM3[4] = 1f; arM3[5] = 0f;
+            arM3[6] = 0f; arM3[7] = 0f; arM3[8] = 1f;
+            return arM3;
+        }
+        arM3[0] = u[0]; arM3[1] = u[1]; arM3[2] = 0f;
+        arM3[3] = u[2]; arM3[4] = u[3]; arM3[5] = 0f;
+        arM3[6] = u[4]; arM3[7] = u[5]; arM3[8] = 1f;
+        return arM3;
+    }
     private final float[] tE = new float[16], tF = new float[16];
     private void shiftBy(Win w, float[] m, float ux, float uy, float uz) {   // the user is at (ux,uy,uz); the window was set up at its base
         android.opengl.Matrix.setIdentityM(tE, 0);
@@ -563,8 +590,12 @@ public class VRRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFram
     public volatile boolean neck = false;                   // the eyes sit in front of the neck: turning the head also moves the eyes a little (gives depth to the windows)
     private float mux = 0, muy = 0, muz = 0, hpx = 0, hpy = 0, hpz = 0;
     private void smoothUser() {
+        NvPoseAr pa = ar;
         NvMotion mo = motion;
-        if (mo != null && mo.enabled) {
+        if (pa != null && pa.isOn() && pa.tracked()) {
+            float[] p = pa.pos();
+            mux = hpx = p[0]; muy = hpy = p[1]; muz = hpz = p[2];
+        } else if (mo != null && mo.enabled) {
             // dead zone: the held position only follows when the tracked position is more than 2.5 cm away from it, so small jitter in the tracking never moves the windows
             float dx = mo.px - hpx, dy = mo.py - hpy, dz = mo.pz - hpz, dl = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
             if (dl > 0.025f) { float g = (1f - 0.025f / dl) * 0.2f; hpx += dx * g; hpy += dy * g; hpz += dz * g; }
@@ -1156,7 +1187,7 @@ public class VRRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFram
         progCam = prog(
             "attribute vec2 p; uniform float zs; varying vec2 pp; void main(){ gl_Position=vec4(p*zs,0.,1.); pp=p; }",
             "#extension GL_OES_EGL_image_external : require\n#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n" +
-            "uniform samplerExternalOES tex; uniform vec2 px; uniform float amt; uniform float lift; uniform float rf; uniform float wp; uniform mat3 dm; uniform vec2 tn; uniform sampler2D mk; uniform float ha; uniform float dpt; uniform vec2 mpx; uniform float mz; uniform float mkOn; uniform vec4 sm; uniform float smOn; uniform float sy; uniform vec4 sb; uniform float sbOn; uniform sampler2D lut; uniform float lutOn; uniform float geo; uniform float so; uniform float tr; uniform sampler2D cl; varying vec2 pp;" +
+            "uniform samplerExternalOES tex; uniform mat3 cuv; uniform float cuvOn; uniform vec2 px; uniform float amt; uniform float lift; uniform float rf; uniform float wp; uniform mat3 dm; uniform vec2 tn; uniform sampler2D mk; uniform float ha; uniform float dpt; uniform vec2 mpx; uniform float mz; uniform float mkOn; uniform vec4 sm; uniform float smOn; uniform float sy; uniform vec4 sb; uniform float sbOn; uniform sampler2D lut; uniform float lutOn; uniform float geo; uniform float so; uniform float tr; uniform sampler2D cl; varying vec2 pp;" +
             "float clog(vec3 c){ vec3 u=clamp(c*16.-0.5,0.,15.); float b0=floor(u.b), fb=u.b-b0, b1=min(b0+1.,15.);" +
             " vec2 x0=vec2(mod(b0,4.)*16.+u.r+0.5, floor(b0/4.)*16.+u.g+0.5)*(1./64.), x1=vec2(mod(b1,4.)*16.+u.r+0.5, floor(b1/4.)*16.+u.g+0.5)*(1./64.);" +
             " return (mix(texture2D(cl,x0).r,texture2D(cl,x1).r,fb)-0.5)*10.; }" +
@@ -1169,7 +1200,7 @@ public class VRRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFram
             " return (1.-smoothstep(0.7,1.15,length(d)))*lum*bgk*smoothstep(0.02,0.10,yy); }" +
             "void main(){ vec2 q=pp; if(wp>0.5){ vec3 d=dm*vec3(pp.x*tn.x,pp.y*tn.y,-1.); if(d.z>-0.02){ gl_FragColor=vec4(0.,0.,0.,1.-mkOn); return; } q=vec2(d.x/(-d.z)/tn.x, d.y/(-d.z)/tn.y); }" +
             " if(abs(q.x)>1.||abs(q.y)>1.){ gl_FragColor=vec4(0.,0.,0.,1.-mkOn); return; }" +
-            " vec2 t=q*0.5+0.5; t=mix(t,1.-t,rf); vec2 uv=vec2(t.x,1.-t.y); vec4 c=texture2D(tex,uv); vec4 c0=c;" +
+            " vec2 t=q*0.5+0.5; t=mix(t,1.-t,rf); vec2 uv=vec2(t.x,1.-t.y); if(cuvOn>0.5){ uv=(cuv*vec3(q,1.)).xy; } vec4 c=texture2D(tex,uv); vec4 c0=c;" +
             " if(amt>0.&&mkOn<1.5){ vec4 b=(texture2D(tex,uv+vec2(px.x,0.))+texture2D(tex,uv-vec2(px.x,0.))+texture2D(tex,uv+vec2(0.,px.y))+texture2D(tex,uv-vec2(0.,px.y)))*0.25; c=clamp(c+(c-b)*amt,0.,1.); }" +
             " if(lift>0.){ c.rgb=min(pow(c.rgb,vec3(1./(1.+lift*0.8)))*(1.+lift*0.5),vec3(1.)); }" +
             // masked pass ("see the real hand through the windows"): the camera picture is drawn again, only where the hand is
@@ -1349,6 +1380,7 @@ public class VRRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFram
         android.opengl.Matrix.setIdentityM(stm, 0);
         st = new SurfaceTexture(camTex[0]);
         st.setOnFrameAvailableListener(this);
+        camTexId = camTex[0];
         host.onCamSurface(st);
     }
 
@@ -1651,6 +1683,12 @@ public class VRRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFram
         GLES20.glUniform1i(ul(progCam, "tex"), 0);
         GLES20.glUniformMatrix4fv(ul(progCam, "stm"), 1, false, stm, 0);
         GLES20.glUniform1f(ul(progCam, "rf"), rot180 ? 1f : 0f);
+        {   // AR 那条腿：相机图由 ARCore 按当前显示方向写进纹理，贴图坐标得用它给的映射
+            NvPoseAr a2 = ar;
+            boolean ao = a2 != null && a2.isOn();
+            GLES20.glUniform1f(ul(progCam, "cuvOn"), ao ? 1f : 0f);
+            if (ao) GLES20.glUniformMatrix3fv(ul(progCam, "cuv"), 1, false, arMatrix(a2.uvMatrix()), 0);
+        }
         GLES20.glUniform2f(ul(progCam, "px"), 1f / Math.max(1, imgW), 1f / Math.max(1, imgH));
         {   // the learnt colour table (32 x 32 over Cb / Cr): a probability of "hand" for every colour
             byte[] lt = cam.lut; long ltT = cam.lutT;
@@ -4209,6 +4247,10 @@ public class VRRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFram
             } else if (sceneScale < 1f) { sceneScale = 1f; sceneW = 0; }
         }
 
+        {   // AR 那条腿每帧都要走一次：位姿、相机纹理、平面都在这里算
+            NvPoseAr a0 = ar;
+            if (a0 != null && a0.isOn()) { try { a0.update(vw, vh, dispRot); } catch (Throwable ignored) { } }
+        }
         updateView();
         int iw = imgW, ih = imgH;
         if (iw <= 0 || ih <= 0) {
@@ -4234,7 +4276,8 @@ public class VRRenderer implements GLSurfaceView.Renderer, SurfaceTexture.OnFram
             } catch (Throwable ignored) { camLagMeasured = 0f; }
             NvMotion mo2 = motion;
             if (mo2 != null) lagNs += (long) (mo2.offMs * 1e6f);           // how much older the picture really is than its time says (found by NvLagTune, the camera against the turn sensor)
-            frameRot = reproj ? rotBefore(System.nanoTime() - lagNs) : null;
+            NvPoseAr a3 = ar;
+            frameRot = (reproj && (a3 == null || !a3.isOn())) ? rotBefore(System.nanoTime() - lagNs) : null;
         }
         int pc = panoCmd;
         if (pc != 0) {
