@@ -1,0 +1,2974 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Phoenix XR</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#10121a">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:system-ui,sans-serif;color:#fff;touch-action:manipulation}
+canvas{display:block;position:fixed;left:0;top:0;width:100%;height:100%;touch-action:none}
+video{position:fixed;left:-10px;top:0;width:2px;height:2px;pointer-events:none}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:#0b1220;z-index:5;text-align:center;padding:20px}
+#start button{font-size:20px;padding:14px 36px;border-radius:30px;border:0;background:#4f8cff;color:#fff}
+#start p{margin:0;opacity:.85;line-height:1.5}
+#hud{position:fixed;left:8px;top:6px;font:11px monospace;opacity:.7;z-index:3;white-space:pre;pointer-events:none}
+#web{position:fixed;left:6%;right:6%;top:5%;bottom:5%;z-index:4;display:flex;flex-direction:column;background:#1e1e21;border-radius:18px;overflow:hidden;touch-action:auto;box-shadow:0 0 0 2px #3a3a3f}
+#web[hidden]{display:none}
+#web.fl1,#web.fl2{top:14%;bottom:14%;width:42%;box-shadow:0 0 0 2px #4f8cff,0 8px 30px rgba(0,0,0,.6)}
+#web.fl1{left:auto;right:3%}
+#web.fl2{left:3%;right:auto}
+#wbar{display:flex;gap:6px;padding:6px;align-items:center;background:#2a2a2e}
+#wbar button{border:0;border-radius:12px;background:#3d3d43;color:#fff;font-size:18px;min-width:44px;height:40px}
+#wbar button:active{background:#5a5a64}
+#wurl{flex:1;min-width:0;height:40px;border:0;border-radius:12px;background:#111;color:#fff;padding:0 12px;font-size:15px}
+#wframe{flex:1;border:0;background:#fff;touch-action:auto}
+</style>
+</head>
+<body>
+<div id="start">
+  <h2 style="margin:0">Phoenix XR</h2>
+  <p>把屏幕转成横屏，然后按开始<br>弹出请求时允许摄像头 + 传感器</p>
+  <button id="go">开始</button>
+  <button id="guide0" style="font-size:16px;padding:10px 26px;background:#3d3d43">📖 使用指南（先看这个）</button>
+  <p id="msg" style="font-size:13px"></p>
+</div>
+<div id="hud"></div>
+<div id="web" hidden>
+  <div id="wbar">
+    <button id="wh" title="这个网站的主页">⌂</button>
+    <input id="wurl" type="text" inputmode="url" autocapitalize="off" autocomplete="off" spellcheck="false">
+    <button id="wgo">前往</button>
+    <button id="wx" title="在新标签页打开">↗</button>
+    <button id="wf" title="悬浮 / 全屏">◱</button>
+    <button id="wc" title="关闭">✕</button>
+  </div>
+  <iframe id="wframe" referrerpolicy="no-referrer" allow="fullscreen; autoplay; clipboard-write" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-presentation"></iframe>
+</div>
+<video id="cam" playsinline muted autoplay></video>
+
+<script>
+// three.js: use the copy bundled in the APK (lib/) when it exists, otherwise the CDN
+(function(){var u='https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js';
+try{var x=new XMLHttpRequest();x.open('HEAD','lib/three.min.js',false);x.send();if(x.status===200)u='lib/three.min.js';}catch(e){}
+document.write('<script src="'+u+'"><\/script>');})();
+</script>
+<script>if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));</script>
+<script type="module">
+const MP_CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MP_MODEL_CDN = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+let HandLandmarker, FilesetResolver, mpLocal = false;
+// hand-tracking files: use the copy bundled inside the APK (mp/, works offline and starts fast); otherwise fall back to the internet
+async function loadMediaPipe(){
+  if (HandLandmarker) return;
+  try{
+    const r = await fetch('mp/hand_landmarker.task', {method:'HEAD'});
+    if (r.ok){ const m = await import('./mp/vision_bundle.mjs'); HandLandmarker = m.HandLandmarker; FilesetResolver = m.FilesetResolver; mpLocal = true; return; }
+  }catch(e){}
+  const m = await import(MP_CDN + '/vision_bundle.mjs'); HandLandmarker = m.HandLandmarker; FilesetResolver = m.FilesetResolver; mpLocal = false;
+}
+
+const VERSION = 'v3.78';
+let SAFE = false, SAFE_ORIG = null, bootT0 = 0, bootPrev = 0;                                    // safe mode: the app did not stay up on its last starts, so risky features start switched off (until the user switches them on)
+// ----- error log: the last 20 problems are kept on the phone and can be looked at in Settings (so a screenshot is enough to find the cause) -----
+const ERRLOG = (() => {
+  let L = []; try{ L = JSON.parse(localStorage.getItem('pxr_errs') || '[]'); if (!Array.isArray(L)) L = []; }catch(e){ L = []; }
+  let tm = 0;
+  function add(msg, where){
+    const m = String(msg || '').slice(0, 160), w = String(where || '').slice(0, 60), last = L[L.length - 1];
+    if (last && last.m === m && last.w === w){ last.c = (last.c || 1) + 1; last.t = Date.now(); }
+    else { L.push({t:Date.now(), m, w, c:1, v:VERSION}); if (L.length > 20) L.shift(); }
+    clearTimeout(tm); tm = setTimeout(() => { try{ localStorage.setItem('pxr_errs', JSON.stringify(L)); }catch(e){} }, 800);
+  }
+  return {add, list:() => L, clear(){ L.length = 0; try{ localStorage.removeItem('pxr_errs'); }catch(e){} }};
+})();
+addEventListener('error', e => ERRLOG.add(e.message, String(e.filename || '').split('/').pop() + ':' + e.lineno));
+addEventListener('unhandledrejection', e => ERRLOG.add('promise: ' + ((e.reason && e.reason.message) || e.reason), ''));
+function openNativeVR(){
+  if (!NATIVE.ok){ showToast('只能在 APK 应用里使用', 2500); return; }
+  try{ if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop()); }catch(e){}   // free the camera so the native screen can open it
+  showToast('打开原生 VR 屏幕 — 点左上角=分屏/全屏，右上角=镜片，返回键=返回', 4000);
+  nativeCall('nv_open', {}, 3000);
+}
+function toggleErrLog(){
+  const old = document.getElementById('errlog'); if (old){ old.remove(); return; }
+  const d = document.createElement('div'); d.id = 'errlog';
+  d.style.cssText = 'position:fixed;left:5%;right:5%;top:8%;bottom:8%;z-index:9;background:rgba(14,16,24,.96);color:#e8ecff;border-radius:16px;padding:12px;font:12px/1.5 monospace;overflow:auto;white-space:pre-wrap';
+  const L = ERRLOG.list().slice().reverse();
+  const body = L.map(x => new Date(x.t).toLocaleTimeString('th-TH') + '  ' + (x.v || '') + '  x' + (x.c || 1) + '\n' + x.m + '\n@ ' + x.w).join('\n\n');
+  const pre = document.createElement('div');
+  pre.textContent = '最近的错误 (' + L.length + ')  版本 ' + VERSION + (SAFE ? '  [安全模式]' : '') + '\n(把这张截图发给我就行)\n\n' + (body || '还没有');
+  d.appendChild(pre);
+  const row = document.createElement('div'); row.style.cssText = 'position:sticky;bottom:0;display:flex;gap:8px;margin-top:10px';
+  const mkb = (t, fn) => { const b = document.createElement('button'); b.textContent = t; b.style.cssText = 'flex:1;height:44px;border:0;border-radius:12px;background:#3d3d43;color:#fff;font-size:15px'; b.onclick = fn; row.appendChild(b); };
+  mkb('关闭', () => d.remove()); mkb('清空列表', () => { ERRLOG.clear(); d.remove(); });
+  d.appendChild(row); document.body.appendChild(d);
+}
+const $ = id => document.getElementById(id);
+const hud = $('hud'), video = $('cam');
+const BG = 0x0b1220;
+const IPDS = [0.054, 0.056, 0.058, 0.060, 0.062, 0.064, 0.066, 0.068, 0.070, 0.072, 0.074, 0.076];
+const PTS = [1.0, 1.4, 1.8, 0, -1], PT_N = ['原始大小', '放大 1.4x', '放大 1.8x', '全屏', '关（虚拟房间）'];   // -1 = no camera picture in the VR box: zero-latency virtual room
+const CQS = [[1280, 720, '720p'], [1920, 1080, '1080p 最清晰'], [854, 480, '480p 最流畅']];   // camera resolution
+const CMS = [0, 0.7, 1], CM_N = ['关', '中等', '强'];   // comfort vignette strength while the head turns
+const camOn = () => S.mr && !(S.stereo && PTS[S.ptI] < 0);
+const boxMode = () => S.mr && S.stereo && PTS[S.ptI] > 0;   // camera picture is a window floating inside the virtual room
+const envShown = () => (!camOn() || boxMode()) && S.mode !== 'v360' && S.mode !== 'cinema';   // passthrough size in the VR box
+const CAMFOVS = [55, 62, 68, 75, 82], VFOVS = [70, 80, 90, 100];                                // real camera width angle / VR view angle (deg)
+const baseFov = () => S.stereo ? VFOVS[S.vfI] : 70;
+const QUAL = [0.75, 1, 1.5], QNAMES = ['省电', '正常', '清晰'];
+const S = {mr:false, stereo:false, ipd:0.063, mode:'home', tab:'all', score:0, cam:false, qi:1, pscale:1.15, page:0, sep:0.08, ptI:0, cfI:2, vfI:2, cmI:1, cqI:0};
+
+/* --- dark-room support --- */
+const NMODES = ['关', '自动', '最亮'], TMODES = ['关', '开', '自动'];
+const N = {mode:1, tm:0, lum:128, gain:1, gainT:1, dark:false, boosting:false, warn:false,
+           torchOK:false, torchOn:false, ev:0, expCap:null, track:null, lastProbe:0, drawnVT:-1,
+           pending:null, pendingFn:null, webFloat:0, swallow:false, webOpen:false, webUrl:'', msg:'', msgUntil:0};
+const HAS_FILTER = 'filter' in CanvasRenderingContext2D.prototype;
+const probeCv = document.createElement('canvas'); probeCv.width = 32; probeCv.height = 18;
+const probeCtx = probeCv.getContext('2d', {willReadFrequently:true});
+const boostCv = document.createElement('canvas'); boostCv.width = 960; boostCv.height = 540;
+const bctx = boostCv.getContext('2d');
+let boostTex = null;
+
+/* --- phone apps (launched through Android deep links) and web shortcuts --- */
+const APPS = [
+  {n:'YouTube',     i:'▶️', pkg:'com.google.android.youtube',      link:'https://www.youtube.com/'},
+  {n:'Spotify',     i:'🎵', pkg:'com.spotify.music',               link:'spotify://'},
+  {n:'LINE',        i:'💬', pkg:'jp.naver.line.android',           link:'line://'},
+  {n:'Facebook',    i:'📘', pkg:'com.facebook.katana',             link:'fb://'},
+  {n:'Messenger',   i:'✉️', pkg:'com.facebook.orca',               link:'fb-messenger://'},
+  {n:'Instagram',   i:'📷', pkg:'com.instagram.android',           link:'https://www.instagram.com/'},
+  {n:'TikTok',      i:'🎬', pkg:'com.zhiliaoapp.musically',        link:'https://www.tiktok.com/'},
+  {n:'Netflix',     i:'🍿', pkg:'com.netflix.mediaclient',         link:'https://www.netflix.com/'},
+  {n:'Google Maps', i:'🗺', pkg:'com.google.android.apps.maps',    link:'https://maps.google.com/'},
+  {n:'Discord',     i:'🎧', pkg:'com.discord',                     link:'https://discord.com/'}
+];
+const WEBS = [
+  {n:'Wikipedia',     i:'📚', url:'https://th.wikipedia.org/'},
+  {n:'OSM 地图',    i:'🗺', url:'https://www.openstreetmap.org/export/embed.html?bbox=100.45%2C13.65%2C100.65%2C13.85&layer=mapnik'},
+  {n:'DuckDuckGo',    i:'🔎', url:'https://html.duckduckgo.com/html/'},
+  {n:'YouTube',       i:'▶️', url:'https://m.youtube.com/'},
+  {n:'Facebook',      i:'📘', url:'https://m.facebook.com/'},
+  {n:'Bing',         i:'🔍', url:'https://cn.bing.com/'},
+  {n:'TikTok',        i:'🎬', url:'https://www.tiktok.com/'},
+  {n:'X (Twitter)',   i:'🐦', url:'https://x.com/'},
+  {n:'Instagram',     i:'📷', url:'https://www.instagram.com/'}
+];
+const NOEMBED = /(^|\.)(youtube\.com|youtu\.be|facebook\.com|fb\.com|instagram\.com|tiktok\.com|twitter\.com|x\.com|netflix\.com|google\.com|line\.me|discord\.com|reddit\.com|linkedin\.com|spotify\.com|shopee\.co\.th|lazada\.co\.th)$/i;   // these refuse to open inside our floating browser
+const BLOCKED_SCHEMES = /^(javascript|data|file|blob|about|vbscript):/i;
+function loadList(k){ try{ const v = JSON.parse(localStorage.getItem(k) || '[]'); return Array.isArray(v) ? v : []; }catch(e){ return []; } }
+function saveList(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+let customApps = loadList('pxr_apps'), customWebs = loadList('pxr_webs');
+
+/* --- tunables --- */
+const PINCH_SETS = [[0.18, 0.30, '紧'], [0.22, 0.34, '中'], [0.28, 0.42, '松']];   // [start, release, label]: thumb-index distance / palm size
+const SMOOTH = [[2.5, 4, '快'], [1.2, 3, '中'], [0.6, 2.5, '柔']];                    // One-Euro filter [minCutoff, beta, label]
+const RATE_MS = [33, 50, 80], RATE_N = ['快', '中', '省电'];                          // minimum gap between hand detections
+const GAZE_N = ['关', '开', '仅分屏'], PTR_N = ['食指尖', '捏合中点'], DEV_N = ['GPU', 'CPU'];
+const LOST_MS = 650;      // keep the last hand pose this long after a missed detection
+const SEL_N = ['捏合', '戳指', '捏合或戳', '空中触摸'], POKE_TH = [0.07, 0.10, 0.14], POKE_N = ['快', '中', '重'];   // how a selection is made; poke = push the index finger toward the camera
+const HOLD_R = 0.45;      // while closing the fingers below this, the cursor stops moving (so it doesn't drift)
+const GEST = [[1, 2.2, 4.0, '快'], [2, 1.2, 3.0, '标准'], [3, 0.7, 2.2, '稳']];   // [agreeing frames, minCutoff, beta, label]: landmarks are smoothed first and a gesture has to hold for this many looks
+const GEST_N = ['快', '标准', '稳'];
+let HIT_SLOP = 14;        // extra px around every button (logical UI px) — the wider it is, the easier small buttons are to hit
+const SLOP_V = [8, 14, 22], SLOP_N = ['准（紧）', '标准', '易点（宽）'], HUD_N = ['关', '精简', '完整'];
+const HAND_D = 1.1;       // distance (m) where the hand skeleton is drawn
+const PANEL_R = 2.2, DOCK_R = 2.0;
+const BASE_W = 2.0, BASE_H = 1.1 * 589 / 563;   // panel size (m) at scale 1
+const PS_MIN = 0.6, PS_MAX = 2.0;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+/* --- saved preferences --- */
+const P = {gaze:0, ptr:0, smooth:1, rate:1, gest:1, pinch:1, dev:0, two:1, sel:0, pokeS:1, airV:3, airD:0, dof:0, stab:1, lens:0, roi:0, wk:0, dres:1, webfps:1, camfps:1, hv:1, gs:1, pri:1, nconv:1, hud:0, slop:1, obj:1};
+// pinch is the default way to click: the thumb and index closing is what everyone works out first, and it needs no forward push
+function loadPrefs(){
+  try{
+    const o = JSON.parse(localStorage.getItem('pxr_prefs') || '{}');
+    for (const k of Object.keys(P)) if (Number.isInteger(o[k]) && o[k] >= 0) P[k] = o[k];
+    if ((o.v || 0) < 316) P.sel = 0;                               // v3.79: pinch is the default now — air touch was too fiddly to start with
+    P.pri = Math.min(P.pri, 2);
+    P.gaze = Math.min(P.gaze, 2); P.ptr = Math.min(P.ptr, 1); P.smooth = Math.min(P.smooth, 2); P.gest = Math.min(P.gest, 2);
+    P.rate = Math.min(P.rate, 2); P.pinch = Math.min(P.pinch, 2); P.dev = Math.min(P.dev, 1); P.two = Math.min(P.two, 1); P.sel = Math.min(P.sel, 3); if (P.sel === 1 || P.sel === 2) P.sel = 3;     // the old poke modes are gone: only pinch (0) and air touch (3) remain
+    P.pokeS = Math.min(P.pokeS, 2); P.airD = Math.min(P.airD, 1); P.dof = Math.min(P.dof, 1); P.lens = Math.min(P.lens, 3); P.roi = Math.min(P.roi, 1); P.wk = Math.min(P.wk, 2); P.nconv = Math.min(P.nconv === undefined ? 1 : P.nconv, 1); P.dres = Math.min(P.dres, 2); P.webfps = Math.min(P.webfps, 3); P.camfps = Math.min(P.camfps, 1); P.hv = Math.min(P.hv, 2); P.gs = Math.min(P.gs, 2); P.stab = Math.min(P.stab, 2);
+    if (Number.isInteger(o.qi) && o.qi >= 0) S.qi = Math.min(o.qi, 2);
+    if (Number.isInteger(o.nm) && o.nm >= 0) N.mode = Math.min(o.nm, 2);
+    if (typeof o.ipd === 'number') S.ipd = clamp(o.ipd, 0.054, 0.076);
+    if (typeof o.sp === 'number') S.sep = clamp(o.sp, 0, 0.24);
+    if (Number.isInteger(o.pt) && o.pt >= 0 && o.pt < PTS.length) S.ptI = o.pt;
+    if (Number.isInteger(o.cf) && o.cf >= 0 && o.cf < CAMFOVS.length) S.cfI = o.cf;
+    if (Number.isInteger(o.vf) && o.vf >= 0 && o.vf < VFOVS.length) S.vfI = o.vf;
+    if (Number.isInteger(o.cm) && o.cm >= 0 && o.cm < CMS.length) S.cmI = o.cm;
+    if (Number.isInteger(o.cq) && o.cq >= 0 && o.cq < CQS.length) S.cqI = o.cq;
+    if (o.w !== 322) P.two = 1;   // v3.22: two-hand tracking + pinch zoom start enabled
+    if (o.v !== 315 || o.fs !== 1) S.ptI = 3;   // one-time reset (again in v3.43) to the full-screen camera picture (the look the user preferred)
+  }catch(e){}
+}
+function savePrefs(){
+  try{ localStorage.setItem('pxr_prefs', JSON.stringify(Object.assign({}, P, {qi:S.qi, nm:N.mode, ipd:S.ipd, sp:S.sep, pt:S.ptI, cf:S.cfI, vf:S.vfI, cm:S.cmI, cq:S.cqI, v:316, w:322, fs:1}, SAFE_ORIG || {}))); }catch(e){}
+}
+loadPrefs();
+hud.style.display = (P.hud && !S.stereo) ? 'block' : 'none';
+HIT_SLOP = SLOP_V[P.slop] ?? 14;
+
+/* ---------- renderer / scene ---------- */
+const renderer = new THREE.WebGLRenderer({antialias:false, powerPreference:'high-performance'});
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(BG);
+scene.fog = new THREE.Fog(BG, 6, 22);
+const camera = new THREE.PerspectiveCamera(70, 1, 0.05, 50);
+scene.add(camera);
+const stereo = new THREE.StereoCamera();
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334466, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 0.6); sun.position.set(1, 2, 1); scene.add(sun);
+
+const env = new THREE.Group(); scene.add(env);
+renderer.domElement.addEventListener('webglcontextlost', () => { try{ showToast('图形上下文暂时丢失，正在恢复…', 3000); }catch(e){} });
+renderer.domElement.addEventListener('webglcontextrestored', () => { try{ showToast('图形已恢复', 2000); invalidateUI(); }catch(e){} });
+const grid = new THREE.GridHelper(30, 30, 0x4f8cff, 0x1c2b4a); grid.position.y = -1.6; grid.renderOrder = -2000; env.add(grid);   // drawn before the camera picture (renderOrder -1000), so the picture simply paints over the grid
+
+const heading = new THREE.Group(); scene.add(heading);
+const groups = {shoot:new THREE.Group(), gallery:new THREE.Group()};
+Object.values(groups).forEach(g => heading.add(g));
+
+function applyQuality(){
+  // in the VR box the lenses magnify the screen, so keep the picture sharp: never go below 1.25x there
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, S.stereo ? Math.max(QUAL[S.qi], 1.25) : QUAL[S.qi]));
+  resize();
+}
+
+/* ---------- canvas UI toolkit ---------- */
+function roundRect(x, a, b, w, h, r){
+  x.beginPath(); x.moveTo(a+r,b); x.arcTo(a+w,b,a+w,b+h,r); x.arcTo(a+w,b+h,a,b+h,r);
+  x.arcTo(a,b+h,a,b,r); x.arcTo(a,b,a+w,b,r); x.closePath();
+}
+// Quest-style "glass" background: soft vertical gradient, thin light edge, faint highlight along the top
+function glassBg(x, w, h, r, alpha, hot){
+  const g = x.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0, 'rgba(' + (hot ? '44,46,54' : '36,38,46') + ',' + alpha + ')'); g.addColorStop(1, 'rgba(' + (hot ? '30,32,38' : '22,23,29') + ',' + alpha + ')');
+  x.fillStyle = g; roundRect(x, 0, 0, w, h, r); x.fill();
+  x.strokeStyle = 'rgba(255,255,255,.10)'; x.lineWidth = 2; roundRect(x, 1, 1, w - 2, h - 2, r - 1); x.stroke();
+  const t = x.createLinearGradient(0, 0, 0, Math.min(90, h * 0.4));
+  t.addColorStop(0, 'rgba(255,255,255,.07)'); t.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = t; roundRect(x, 2, 2, w - 4, Math.min(90, h * 0.4), r - 2); x.fill();
+}
+// W,H = logical size used by the drawing code; k = texture sharpness multiplier
+const UITEX = [];
+// split-screen view shrinks the panels a lot, so text needs mipmaps there; flat view skips them (cheaper uploads)
+function applyTexFilter(tex){
+  const on = !!(S.stereo && renderer.capabilities.isWebGL2);
+  tex.generateMipmaps = on; tex.minFilter = on ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+  tex.anisotropy = on ? Math.min(4, renderer.capabilities.getMaxAnisotropy()) : 1; tex.needsUpdate = true;
+}
+function makeUI(W, H, k, draw){
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(W*k); canvas.height = Math.round(H*k);
+  const ctx = canvas.getContext('2d');
+  const tex = new THREE.CanvasTexture(canvas);
+  applyTexFilter(tex); UITEX.push(tex);
+  tex.magFilter = THREE.LinearFilter;
+  const ui = {W, H, ctx, tex, regions:[], hover:null, press:null, dirty:true, mesh:null};
+  ui.mat = new THREE.MeshBasicMaterial({map:tex, transparent:true, side:THREE.DoubleSide, fog:false, depthWrite:false});
+  ui.reg = (id, x, y, w, h, fn) => ui.regions.push({id, x, y, w, h, fn});
+  ui.redraw = () => {
+    ui.regions.length = 0;
+    ctx.setTransform(k, 0, 0, k, 0, 0);
+    draw(ctx, ui);
+    tex.needsUpdate = true; ui.dirty = false;
+  };
+  ui.at = uv => {
+    const cx = uv.x*W, cy = (1-uv.y)*H;
+    for (let i = ui.regions.length-1; i >= 0; i--){
+      const r = ui.regions[i];
+      if (cx >= r.x-HIT_SLOP && cx <= r.x+r.w+HIT_SLOP && cy >= r.y-HIT_SLOP && cy <= r.y+r.h+HIT_SLOP) return r;
+    }
+    return null;
+  };
+  return ui;
+}
+function invalidateUI(){ panel.dirty = true; dock.dirty = true; }
+
+/* ---------- actions ---------- */
+function toggleMR(){
+  if (!S.cam) return;
+  setMR(!S.mr);
+  if (S.mr && S.stereo && PTS[S.ptI] < 0){ S.ptI = 3; savePrefs(); refreshBackground(); showToast('已开启摄像头画面，全屏模式（可在 设置 > VR Box 里的摄像头画面 调整）', 4500); }   // asking for the camera must show the camera
+  invalidateUI();
+}
+function toggleSplit(){
+  S.stereo = !S.stereo;
+  if (S.stereo){            // bigger menus in the VR box so the text is readable
+    S._ps0 = S.pscale; S._ds0 = dock.mesh.scale.x;
+    S.pscale = Math.max(S.pscale, 1.9); dock.mesh.scale.setScalar(Math.max(dock.mesh.scale.x, 1.35));
+    wins.forEach(w => { w.s = Math.min(2.5, w.s * WBOOST); w.ui.mesh.scale.setScalar(w.s); });
+  } else {
+    wins.forEach(w => { w.s = Math.max(0.5, w.s / WBOOST); w.ui.mesh.scale.setScalar(w.s); });
+    if (S._ps0) S.pscale = S._ps0;
+    if (S._ds0) dock.mesh.scale.setScalar(S._ds0);
+  }
+  UITEX.forEach(applyTexFilter); applyQuality(); refreshBackground(); invalidateUI();
+}
+const SEPS = [0, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.14, 0.16, 0.18, 0.20, 0.22, 0.24];
+function cycleSep(){
+  let bi = 0; SEPS.forEach((v, i) => { if (Math.abs(v - S.sep) < Math.abs(SEPS[bi] - S.sep)) bi = i; });
+  S.sep = SEPS[(bi + 1) % SEPS.length]; savePrefs(); invalidateUI();
+  showToast('左右画面间距 ' + Math.round(S.sep*100) + '% （若仍看到重影，试着增减）', 3500);
+}
+function cyclePT(){ S.ptI = (S.ptI + 1) % PTS.length; savePrefs(); refreshBackground(); invalidateUI(); showToast('VR Box 里的摄像头画面：' + PT_N[S.ptI] + (PTS[S.ptI] < 0 ? ' （无延迟，最不容易晕）' : ''), 3500); }
+function cycleCM(){ S.cmI = (S.cmI + 1) % CMS.length; savePrefs(); invalidateUI(); showToast('防晕（转头时边缘变暗）：' + CM_N[S.cmI], 3000); }
+function cycleCQ(){
+  S.cqI = (S.cqI + 1) % CQS.length; savePrefs(); invalidateUI();
+  if (N.track) N.track.applyConstraints({width:{ideal:CQS[S.cqI][0]}, height:{ideal:CQS[S.cqI][1]}, frameRate:{ideal:CAMFPS[P.camfps], min:15}}).catch(() => {});
+  showToast('摄像头分辨率 ' + CQS[S.cqI][2] + (S.cqI === 1 ? ' （如果卡顿就往下调）' : ''), 3500);
+}
+function cycleCF(){ S.cfI = (S.cfI + 1) % CAMFOVS.length; savePrefs(); invalidateUI(); showToast('真实摄像头视角 ' + CAMFOVS[S.cfI] + '° （调到真实画面大小和眼睛看到的一致）', 4000); }
+function cycleVF(){ S.vfI = (S.vfI + 1) % VFOVS.length; savePrefs(); resize(); refreshBackground(); invalidateUI(); showToast('VR 视角 ' + VFOVS[S.vfI] + '°', 3000); }
+function cycleIPD(){
+  let bi = 0; IPDS.forEach((v, i) => { if (Math.abs(v - S.ipd) < Math.abs(IPDS[bi] - S.ipd)) bi = i; });
+  S.ipd = IPDS[(bi + 1) % IPDS.length]; savePrefs(); invalidateUI();
+  showToast('瞳距 ' + Math.round(S.ipd*1000) + ' mm（分屏时两眼看到的画面要有重叠，不能一左一右分开，也不能挤在一起）', 4000);
+}
+function cycleQuality(){ qiCap = null; S.qi = (S.qi + 1) % QUAL.length; applyQuality(); savePrefs(); invalidateUI(); }
+function zoomPanel(f){ S.pscale = clamp(S.pscale*f, PS_MIN, PS_MAX); }
+function showToast(msg, ms){
+  N.msg = msg; N.msgUntil = performance.now() + (ms || 3500);
+  if (typeof toast !== 'undefined'){ toast.dirty = true; toast.mesh.visible = true; }
+}
+function buildIntent(a){
+  const link = (a.link || '').trim();
+  if (!link || BLOCKED_SCHEMES.test(link)) return null;
+  const m = link.match(/^([a-z][a-z0-9+.\-]*):\/\/(.*)$/i);
+  if (!m || !a.pkg) return link;
+  const fb = 'https://play.google.com/store/apps/details?id=' + a.pkg;
+  return 'intent://' + m[2] + '#Intent;scheme=' + m[1].toLowerCase() + ';package=' + a.pkg + ';S.browser_fallback_url=' + encodeURIComponent(fb) + ';end';
+}
+// Chrome only follows intent: links right after a real touch, so a hand gesture alone may be refused
+function go(url){
+  if (!NATIVE.ok && navigator.userActivation && !navigator.userActivation.isActive){
+    N.pending = url; showToast('点屏幕 1 次以打开应用', 6000); return;
+  }
+  window.location.href = url;
+}
+function launchApp(a){
+  const u = buildIntent(a);
+  if (!u){ showToast('应用链接无效'); return; }
+  showToast('正在打开 ' + a.n + '…', 2500);
+  go(u);
+}
+function addApp(){
+  vrPrompt('应用名称（例如 YouTube）', n => vrPrompt('包名（可留空）例如 com.google.android.youtube', pkg => vrPrompt('应用支持的链接 例如 https://www.youtube.com/', link => addAppDone(n, pkg, link))));
+}
+function addAppDone(n, pkg, link){
+  n = (n || '').trim(); pkg = (pkg || '').trim(); link = (link || '').trim();
+  if (!n) return;
+  if (!link || BLOCKED_SCHEMES.test(link) || !/^[a-z][a-z0-9+.\-]*:\/\//i.test(link)){ showToast('链接无效'); return; }
+  customApps.push({n, pkg, link, i:'📱', custom:true}); saveList('pxr_apps', customApps); invalidateUI();
+}
+// confirm() does not exist inside the APK: ask twice within 4 seconds instead
+let confirmKey = '', confirmT = 0;
+function confirmTwice(key, msg, fn){
+  const now = performance.now();
+  if (confirmKey === key && now - confirmT < 4000){ confirmKey = ''; fn(); return; }
+  confirmKey = key; confirmT = now; showToast(msg + ' — 再按一次确认', 4000);
+}
+function clearApps(){ confirmTwice('apps', '删除所有自己添加的应用', () => { customApps = []; saveList('pxr_apps', customApps); S.page = 0; invalidateUI(); }); }
+function normUrl(u){
+  u = (u || '').trim(); if (!u) return null;
+  if (/^https?:\/\//i.test(u)) return u;
+  if (BLOCKED_SCHEMES.test(u)) return null;
+  if (/^[^\s\/]+\.[^\s]+$/.test(u)) return 'https://' + u;
+  return 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(u);
+}
+function openWeb(url){
+  const u = normUrl(url); if (!u){ showToast('URL 无效'); return; }
+  if (NATIVE.ok){ openNativeWeb(u); return; }       // APK: a real browser drawn inside VR
+  let host = ''; try{ host = new URL(u).hostname; }catch(e){}
+  if (NOEMBED.test(host)){          // the site forbids being shown inside another page: use the phone's own browser
+    showToast('这个网站无法内嵌，改用新标签页打开', 4500);
+    window.open(u, '_blank');
+    return;
+  }
+  if (S.stereo) toggleSplit();
+  N.webUrl = u; $('wurl').value = u; $('wframe').src = u;
+  $('web').hidden = false; N.webOpen = true;
+}
+function closeWeb(){
+  $('web').hidden = true; $('wframe').src = 'about:blank'; N.webOpen = false; invalidateUI();
+}
+function addWeb(){
+  vrPrompt('网站名称', n => vrPrompt('URL 例如 https://zh.wikipedia.org', u => {
+    n = (n || '').trim(); const url = normUrl(u); if (!n) return;
+    if (!url){ showToast('URL 无效'); return; }
+    customWebs.push({n, url, i:'🌐', custom:true}); saveList('pxr_webs', customWebs); invalidateUI();
+  }));
+}
+function askWeb(){ vrPrompt('输入 URL 或搜索词', u => { if (u) openWeb(u); }); }
+function clearWebs(){ confirmTwice('webs', '删除所有自己添加的网站', () => { customWebs = []; saveList('pxr_webs', customWebs); S.page = 0; invalidateUI(); }); }
+function setTorch(on){
+  if (!N.track || !N.torchOK) return;
+  N.track.applyConstraints({advanced:[{torch:on}]})
+    .then(() => { N.torchOn = on; invalidateUI(); })
+    .catch(() => { N.torchOK = false; N.torchOn = false; invalidateUI(); });
+}
+function applyTorch(){
+  if (!N.torchOK) return;
+  if (N.tm === 1 && !N.torchOn) setTorch(true);
+  else if (N.tm === 0 && N.torchOn) setTorch(false);
+}
+function cycleTorch(){ if (!N.torchOK) return; N.tm = (N.tm + 1) % 3; applyTorch(); invalidateUI(); }
+function quickTorch(){ if (!N.torchOK) return; N.tm = (N.tm === 1) ? 0 : 1; applyTorch(); invalidateUI(); }
+function cycleNight(){ N.mode = (N.mode + 1) % 3; N.lastProbe = 0; savePrefs(); invalidateUI(); }
+function cycleP(k, n){ if (SAFE_ORIG) delete SAFE_ORIG[k]; P[k] = (P[k] + 1) % n; savePrefs(); invalidateUI(); }
+function cycleGaze(){ cycleP('gaze', 3); }
+function cyclePtr(){ cycleP('ptr', 2); }
+function cycleSmooth(){ cycleP('smooth', 3); }
+function cycleRate(){ cycleP('rate', 3); }
+function cycleGest(){ cycleP('gest', 3); showToast('手势稳定：' + GEST_N[P.gest] + '（关键点先平滑，再连续几帧一致才算数；越稳越不容易误触，反应稍慢）', 4500); }
+function cyclePinch(){ cycleP('pinch', 3); }
+function cycleSel(){ P.sel = P.sel === 3 ? 0 : 3; savePrefs(); invalidateUI(); showToast('选择方式：' + SEL_N[P.sel] + (P.sel === 0 ? ' （拇指与食指捏合来点击或拖动）' : (P.sel === 3 ? ' （伸出食指往前像触摸屏幕，保持可拖动，把手收回即松开 • 或者捏住拖动条直接拖）' : '')), 4500); }
+function cycleAirD(){ cycleP('airD', 2); showToast(P.airD === 0 ? '触摸方向：手往前伸（远离摄像头）= 按下' : '触摸方向：手往摄像头方向收 = 按下', 4000); }
+const DOF_N = ['3DoF（转头）', '6DoF（实验：前倾/迈步）'], STAB_N = ['关', '中', '强'];
+function cycleDof(){ cycleP('dof', 2); headPos.set(0,0,0); headVel.set(0,0,0); showToast(P.dof === 0 ? '3DoF：只跟随转头（最稳）' : '6DoF 实验：用加速度传感器捕捉短距离迈步/前倾，然后缓慢回正（手机没有真正的定位传感器）', 5500); }
+const LENS_N = ['关', '轻', '中', '强'];
+function cycleLens(){ cycleP('lens', 4); showToast('VR Box 镜片补偿：' + LENS_N[P.lens] + (P.lens ? ' （透过镜片看时扭曲画面矫正，分屏模式可用）' : ''), 4500); }
+function cycleRoi(){ cycleP('roi', 2); roiPrev = null; showToast(P.roi ? '只检测手周围区域：开（实验）手经常丢失就关掉' : '只检测手周围区域：关', 4000); }
+const HV_N = ['骨架', '发光手影', '两者'], GS_N = ['跟随精确', '柔和', '很柔和'], GS_T = [0, 0.07, 0.16];
+function cycleHv(){ cycleP('hv', 3); showToast('手部样式：' + HV_N[P.hv], 2500); }
+const PRI_N = ['画面最流畅', '平衡（绘制 45 fps）', '跟手优先（绘制 30 fps）'], PRI_FPS = [0, 45, 30];
+function cyclePri(){ cycleP('pri', 3); showToast('优先级：' + PRI_N[P.pri] + (P.pri ? ' — 有手时降低绘制，把 GPU 留给手部检测' : ''), 4000); }
+function cycleGs(){ cycleP('gs', 3); showToast('拖动时面板跟手：' + GS_N[P.gs], 2500); }
+const WEBFPS = [10, 15, 20, 30], CAMFPS = [30, 60];
+function cycleWebFps(){ cycleP('webfps', 4); NB.fpsSent = 0; showToast('VR 里网页的帧率：' + WEBFPS[P.webfps] + ' • 低 = 设备更流畅，网页里的视频会更卡', 4000); }
+function cycleCamFps(){ cycleP('camfps', 2); applyCamFps(); showToast('摄像头帧率：' + CAMFPS[P.camfps] + (P.camfps === 0 ? ' （设备更凉，但头显里的真实画面延迟稍大）' : ''), 4500); }
+function applyCamFps(){ if (N.track) N.track.applyConstraints({frameRate:{ideal:CAMFPS[P.camfps], min:15}}).catch(() => {}); }
+const DRES = [320, 384, 512], DRES_N = ['低（快）', '中', '高（识别准，更慢）'];
+function cycleDres(){ cycleP('dres', 3); showToast('手部检测分辨率：' + DRES_N[P.dres] + ' • 高 = 远处的手/双手识别更好，但帧率下降', 4500); }
+function cycleNconv(){ cycleP('nconv', 2); showToast(P.nconv ? '图像转换送检测器：辅助线程（主线程更轻，但延迟增加）' : '图像转换送检测器：主线程（延迟更小）', 4000); }
+function cycleWk(){ cycleP('wk', NATIVE.ok ? 3 : 2); nhOff = false; wkOffNow = false; showToast(['手部检测独立线程：关', '手部检测独立线程：开（实验）正在重启…', '应用内（原生）手部检测：开（实验）正在重启…'][P.wk], 3500); reinitHands(); }
+function cycleStab(){ cycleP('stab', 3); showToast('防抖：' + STAB_N[P.stab], 2500); }
+function hudBrief(fps){
+  return VERSION + ' | ' + Math.round(fps) + ' fps | 手：' + (H.ok ? '看得见' : '没看到')
+    + (delegate === '-' ? ' | 正在加载手部模型…' : '') + (delegate === 'fail' ? ' | ⚠ 模型加载失败' : '')
+    + (errN ? ' | ⚠ 错误 ' + errN + ' 次' : '') + (SAFE ? ' | ⚠ 安全模式' : '');
+}
+function cycleHud(){
+  cycleP('hud', 3); hud.style.display = (P.hud && !S.stereo) ? 'block' : 'none';
+  if (!P.hud) hud.textContent = '';
+  showToast('屏幕调试信息：' + HUD_N[P.hud] + (P.hud ? '（只在手机屏上显示，分屏 VR 里不显示）' : '（屏幕上不再滚数字了）'), 3800);
+}
+function cycleSlop(){
+  cycleP('slop', 3); HIT_SLOP = SLOP_V[P.slop];
+  showToast('按钮命中容错：' + SLOP_N[P.slop] + '（按钮边缘外再容错 ' + HIT_SLOP + ' px；觉得按钮难点就调宽，容易误点就调紧）', 4200);
+}
+function boxFit(){
+  S.ipd = 0.064; S.sep = 0.10; P.lens = 2; S.vfI = 2; S.cmI = 1; P.stab = 1;
+  savePrefs(); resize(); refreshBackground(); invalidateUI();
+  showToast('已套用常见手机盒子参数：瞳距 64mm • 画面间距 10% • 镜片补偿 中 • 防抖 中。还晃眼就单项微调：重影→调「左右画面间距」，边缘发弯→调「镜片补偿」，看着晕→调「防抖」', 9000);
+}
+function openGuide(){
+  const old = document.getElementById('guide'); if (old){ old.remove(); return; }
+  const d = document.createElement('div'); d.id = 'guide';
+  d.style.cssText = 'position:fixed;inset:0;z-index:9;background:#0b0e16;color:#dde3f5;overflow:auto;-webkit-overflow-scrolling:touch';
+  const h = t => "<h2 style='font-size:17px;margin:30px 0 10px;padding-left:10px;border-left:4px solid #4f8cff;color:#9dbcff'>" + t + '</h2>';
+  const p = t => "<p style='margin:9px 0'>" + t + '</p>';
+  const li = t => "<li style='margin:8px 0'>" + t + '</li>';
+  const b = t => "<b style='color:#fff'>" + t + '</b>';
+  const c = t => "<code style='background:#232838;color:#8fe3b0;padding:1px 6px;border-radius:5px;font-size:13px'>" + t + '</code>';
+  let o = '';
+  o += "<h1 style='font-size:23px;margin:4px 0 2px'>Phoenix XR 使用指南</h1>";
+  o += "<div style='opacity:.55;font-size:13px'>" + VERSION + " · 手机加 VR 盒子的手势操作</div>";
+
+  o += h('一、三分钟上手');
+  o += "<ol style='padding-left:22px;margin:8px 0'>";
+  o += li('手机' + b('横过来放') + '，插进 VR 盒子（或用支架摆桌上，先不用盒子也行）');
+  o += li('打开 Phoenix XR，点' + b('开始') + '，弹窗问权限时允许' + b('摄像头') + '和' + b('传感器') + '——不给摄像头权限手就没法识别');
+  o += li('把手抬到胸前，' + b('离手机 30 到 60 厘米') + '，' + b('掌心朝向手机镜头') + '，屏幕里会出现手的骨架');
+  o += li('用手指指到按钮上，' + b('拇指和食指指尖碰一下') + '（捏合）就是点击');
+  o += '</ol>';
+  o += p("看不到手？先看第五节「手经常丢」。");
+
+  o += h('二、怎么点击（最常用）');
+  o += p('默认方式是' + b('捏合') + '：拇指和食指指尖碰一下 = 点一下；捏住不放 = 按住；捏住后移动 = 拖动；松开手 = 松手。');
+  o += "<ul style='padding-left:22px;margin:8px 0'>";
+  o += li('翻页：捏住面板左右滑动');
+  o += li('拖动面板：捏住面板底部的' + b('横条') + '拖动');
+  o += li('换分类：点面板上方的图标');
+  o += '</ul>';
+  o += p("捏合不习惯的话，" + c('设置 → 手与控制 → 选择方式') + "可以换成另一种：");
+  o += "<ul style='padding-left:22px;margin:8px 0'>";
+  o += li(b('捏合') + '（出厂默认）：拇指食指碰一下就点，最好学');
+  o += li(b('空中触摸') + '：食指往前伸向屏幕，靠得够近就算按下，适合连续拖动和翻页');
+  o += '</ul>';
+  o += p('两种只能二选一，点一次就切过去。');
+
+  o += h('三、点不准怎么办（按顺序试）');
+  o += "<ol style='padding-left:22px;margin:8px 0'>";
+  o += li(c('设置 → 手与控制 → 按钮命中容错') + ' 调成' + b('易点（宽）') + '——最立竿见影的一项');
+  o += li(c('设置 → 手与控制 → 捏合灵敏度') + ' 调成' + b('松') + '——手指没完全碰上也算捏住');
+  o += li(c('设置 → 手与控制 → 手势稳定') + ' 调成' + b('快') + '——反应更灵，但可能多误触');
+  o += li('手离手机保持在 30 到 60 厘米，太近会出画面，太远手指太细');
+  o += li('手要' + b('正面朝向镜头') + '，不要斜着横着');
+  o += li('环境太暗就开' + c('设置 → 画面与摄像头 → 暗光模式'));
+  o += '</ol>';
+  o += p("反方向：如果总是误触、没想点也点了，把上面三项分别调回" + b('紧') + '、' + b('中') + '、' + b('稳') + '。');
+
+  o += h('四、手机盒子不配 / 看着晃眼');
+  o += p('先点一下这一个大招：' + c('设置 → VR Box → 一键盒子适配') + '，它会一次把常见手机盒子的参数全部设好。');
+  o += p('还是不舒服，就对着症状单项调：');
+  o += "<ul style='padding-left:22px;margin:8px 0'>";
+  o += li(b('看到两个重影、叠不上') + ' → 调' + c('左右画面间距') + '，一档一档试，直到两个画面合成一个');
+  o += li(b('画面边缘是弯的、中间被放大') + ' → 调' + c('VR Box 镜片补偿') + '，从「中」开始试');
+  o += li(b('一转头就头晕') + ' → 调' + c('防晕') + '（转头时四周变暗），再加' + c('防画面抖动/位移'));
+  o += li(b('画面边缘被切掉') + ' → 调' + c('VR Box 视角') + '，调大一点');
+  o += li(b('东西看着太远或太近') + ' → 调' + c('瞳距') + '，一般 63 到 64 mm 就对');
+  o += li(b('上面都不管用') + ' → 把手机盒子' + b('镜片擦干净') + '，屏幕亮度调高，这比任何设置都有用');
+  o += '</ul>';
+  o += p("注意：" + b('瞳距') + "只改立体深度感，治不了重影；重影只跟" + b('左右画面间距') + '有关。');
+
+  o += h('五、手经常丢 / 跟不上');
+  o += "<ul style='padding-left:22px;margin:8px 0'>";
+  o += li('光线要够，背光（身后亮、手发黑）最容易丢，开' + c('暗光模式'));
+  o += li(c('设置 → 手与控制 → 手部追踪频率') + ' 调成' + b('快'));
+  o += li(c('设置 → 系统 → 手部检测分辨率') + ' 调成' + b('高') + '（会吃性能，卡就调回中）');
+  o += li('画面卡、发热 → ' + c('设置 → 画面与摄像头 → 摄像头分辨率') + ' 调' + b('480p') + '，' + c('画质') + '调低');
+  o += li('两只手都用 → 开' + c('设置 → 手与控制 → 双手缩放') + '；只用一只手时关掉更稳');
+  o += '</ul>';
+
+  o += h('六、屏幕上一堆数字是什么（现在已经关了）');
+  o += p('那是开发调试信息，你开机看到的所有数字就是它。' + b('默认已经关掉了') + '，屏幕上不会再滚。');
+  o += p('想看或想调灵敏度时可以开：' + c('设置 → 系统 → 屏幕调试信息') + '，有' + b('关 / 精简 / 完整') + '三档。');
+  o += "<ul style='padding-left:22px;margin:8px 0'>";
+  o += li(b('精简') + '：只显示 FPS（流畅不流畅）和' + b('手有没有被看到'));
+  o += li(b('完整') + '：多显示每帧耗时、' + b('捏合比') + '、弯指数——调灵敏度时看它就知道为什么点不上');
+  o += li('分屏 VR 模式下永远不显示');
+  o += '</ul>';
+
+  o += h('七、设置项速查');
+  o += "<div style='font-size:13.5px;line-height:2;background:#141926;border-radius:12px;padding:12px 14px'>";
+  o += '点不准 → 按钮命中容错 / 捏合灵敏度<br>';
+  o += '容易误触 → 手势稳定调稳 / 命中容错调紧<br>';
+  o += '晃眼流泪 → 一键盒子适配 → 左右画面间距 → 镜片补偿<br>';
+  o += '画面卡 → 摄像头分辨率 480p / 画质 低 / 手部追踪频率 中<br>';
+  o += '手电筒、暗光 → 画面与摄像头<br>';
+  o += '调乱了 → 系统 → 重置设置';
+  o += '</div>';
+
+  o += h('八、出问题了');
+  o += li(c('设置 → 系统 → 最近的错误') + ' → 截屏发我，能直接看出原因');
+  o += li('模型加载失败（屏幕提示）→ 检查 APK 是不是完整安装的，重装一次');
+  o += li('彻底调乱了：' + c('设置 → 系统 → 重置设置'));
+
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'max-width:720px;margin:0 auto;padding:20px 18px 110px;font:14.5px/1.8 system-ui,-apple-system,sans-serif';
+  wrap.innerHTML = o;
+  const bar = document.createElement('div');
+  bar.style.cssText = 'position:fixed;left:0;right:0;bottom:0;padding:12px 16px;background:linear-gradient(transparent,#0b0e16 30%);display:flex;gap:10px';
+  const mk = (t, css, fn) => { const x = document.createElement('button'); x.textContent = t; x.style.cssText = 'flex:1;height:46px;border:0;border-radius:14px;color:#fff;font-size:15px;' + css; x.onclick = fn; return x; };
+  bar.appendChild(mk('一键盒子适配', 'background:#33449e', () => { boxFit(); }));
+  bar.appendChild(mk('关闭', 'background:#3d3d43', () => d.remove()));
+  d.appendChild(wrap); d.appendChild(bar); document.body.appendChild(d);
+}
+window.pxrGuide = openGuide;
+const g0 = document.getElementById('guide0'); if (g0) g0.onclick = () => openGuide();
+function cyclePokeS(){ cycleP('pokeS', 3); showToast('戳击灵敏度：' + POKE_N[P.pokeS], 2500); }
+function cycleDev(){ finishSpeedTest(); cycleP('dev', 2); showToast('正在切换手部追踪处理器…', 2500); reinitHands(); }
+function cycleTwo(){ cycleP('two', 2); showToast(P.two ? '双手模式已开：两只手都能用 • 双手捏合后张开/合拢可缩放' : '双手模式已关', 3500); reinitHands(); }
+// one-time speed test on first run: if the GPU is slow for hand tracking, try the CPU and keep whichever is faster
+const DT = {done:false, n:0, sum:0, gpu:0};
+try{ DT.done = localStorage.getItem('pxr_dt') === '1'; }catch(e){}
+function finishSpeedTest(){ DT.done = true; try{ localStorage.setItem('pxr_dt', '1'); }catch(e){} }
+function speedTest(ms){
+  if (DT.done || P.dev === 2) return;
+  if (!(delegate === 'GPU' || delegate === 'CPU')) return;
+  if (++DT.n <= 3) return;                    // skip warm-up frames
+  DT.sum += ms;
+  if (DT.n < 13) return;
+  const avg = DT.sum / 10; DT.n = 0; DT.sum = 0;
+  if (delegate === 'GPU'){
+    if (avg <= 60){ finishSpeedTest(); return; }          // GPU is fast enough
+    DT.gpu = avg; P.dev = 1; savePrefs(); showToast('手部追踪慢 (' + Math.round(avg) + ' ms）试试 CPU…', 3500); reinitHands();
+  } else if (DT.gpu){
+    if (avg < DT.gpu * 0.9){ showToast('CPU 更快 (' + Math.round(avg) + ' ms）继续用 CPU', 3500); }
+    else { P.dev = 0; savePrefs(); showToast('GPU 更快或持平，切回 GPU', 3500); reinitHands(); }
+    finishSpeedTest();
+  } else finishSpeedTest();
+}
+let hRun = false, hAgain = false;
+async function reinitHands(){                            // changes made while it is running are applied once after it, never two startups at once
+  if (hRun){ hAgain = true; return; }
+  hRun = true;
+  try{ do{ hAgain = false; await reinitHandsRun(); }while(hAgain); } finally{ hRun = false; }
+}
+async function reinitHandsRun(){
+  wkStop();
+  try{ if (landmarker){ landmarker.close(); landmarker = null; } }catch(e){ landmarker = null; }
+  try{ if (lmTwo){ lmTwo.close(); lmTwo = null; } }catch(e){ lmTwo = null; }
+  mainTwo = false; mainProbeN = 0;
+  HANDS.forEach(h => { h.ok = false; h.lm = null; h.pinch = false; h.pinchRaw = false; h.fist = false; h.pp = null; }); ZM = null; ZC = null;
+  await initHands();
+  invalidateUI();
+}
+function resetSettings(){
+  SAFE_ORIG = null;
+  Object.assign(P, {sel:0, gaze:0, ptr:0, smooth:1, rate:1, gest:1, pinch:1, dev:0, two:0, dof:0, stab:1, lens:0, roi:0, wk:(typeof NATIVE !== 'undefined' && NATIVE.ok) ? 2 : 0, dres:1, webfps:1, camfps:1, hv:1, gs:1, pri:1, nconv:1, hud:0, slop:1, obj:1});
+  HIT_SLOP = SLOP_V[P.slop];
+  S.qi = 1; N.mode = 1; S.ipd = 0.064; S.sep = 0.08; S.ptI = 3; S.cfI = 2; S.vfI = 2; N.lastProbe = 0;
+  applyQuality(); savePrefs(); invalidateUI(); showToast('设置已重置', 2500);
+  reinitHands();
+}
+function applyExposure(){
+  if (!N.track || !N.expCap) return;
+  const c = N.expCap;
+  let v = N.ev ? c.max * 0.85 : 0;
+  if (c.step) v = Math.round(v / c.step) * c.step;
+  v = clamp(v, c.min, c.max);
+  N.track.applyConstraints({advanced:[{exposureCompensation:v}]}).catch(() => {});
+}
+// head-locked camera picture for the VR box, sized to the camera's real viewing angle so the world isn't magnified (magnification = dizziness)
+const PT = {fx:1, fy:1};
+const ptMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({color:0xffffff, depthTest:false, depthWrite:false, fog:false}));
+ptMesh.renderOrder = -1000; ptMesh.frustumCulled = false; ptMesh.visible = false; ptMesh.position.set(0, 0, -PANEL_R); camera.add(ptMesh);
+// ----- object recognition layer: boxes and labels drawn on the camera picture (EfficientDet runs in the app) -----
+const OBJ = {on:false, tried:false, busy:false, at:0, gap:520, list:[], inf:0, dec:0};
+const objShotCv = document.createElement('canvas'); objShotCv.width = 448; objShotCv.height = 252;
+const objShotCtx = objShotCv.getContext('2d');
+const objLayCv = document.createElement('canvas'); objLayCv.width = 1024; objLayCv.height = 576;
+const objLayCtx = objLayCv.getContext('2d');
+const objTex = new THREE.CanvasTexture(objLayCv);
+const objMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({map:objTex, transparent:true, depthTest:false, depthWrite:false, fog:false}));
+objMesh.renderOrder = -999; objMesh.frustumCulled = false; objMesh.visible = false; objMesh.position.set(0, 0, -PANEL_R); camera.add(objMesh);
+const OBJ_CN = {person:'人', bicycle:'自行车', car:'汽车', motorcycle:'摩托', airplane:'飞机', bus:'公交车', train:'火车', truck:'卡车', boat:'船',
+  'traffic light':'红绿灯', 'fire hydrant':'消防栓', 'stop sign':'路牌', 'parking meter':'停车表', bench:'长椅', bird:'鸟', cat:'猫', dog:'狗', horse:'马',
+  sheep:'羊', cow:'牛', elephant:'大象', bear:'熊', zebra:'斑马', giraffe:'长颈鹿', backpack:'背包', umbrella:'雨伞', handbag:'包', tie:'领带',
+  suitcase:'行李箱', frisbee:'飞盘', skis:'滑雪板', snowboard:'滑雪板', 'sports ball':'球', kite:'风筝', 'baseball bat':'球棒', 'baseball glove':'手套',
+  skateboard:'滑板', surfboard:'冲浪板', 'tennis racket':'球拍', bottle:'瓶子', 'wine glass':'酒杯', cup:'杯子', fork:'叉子', knife:'刀', spoon:'勺子',
+  bowl:'碗', banana:'香蕉', apple:'苹果', sandwich:'三明治', orange:'橙子', broccoli:'西兰花', carrot:'胡萝卜', 'hot dog':'热狗', pizza:'披萨',
+  donut:'甜甜圈', cake:'蛋糕', chair:'椅子', couch:'沙发', 'potted plant':'植物', bed:'床', 'dining table':'桌子', toilet:'马桶', tv:'屏幕',
+  laptop:'笔记本', mouse:'鼠标', remote:'遥控器', keyboard:'键盘', 'cell phone':'手机', microwave:'微波炉', oven:'烤箱', toaster:'烤面包机',
+  sink:'水槽', refrigerator:'冰箱', book:'书', clock:'钟', vase:'花瓶', scissors:'剪刀', 'teddy bear':'玩偶', 'hair drier':'吹风机', toothbrush:'牙刷'};
+function roundRectObj(g, x, y, w, h, r){ if (typeof roundRect === 'function'){ roundRect(g, x, y, w, h, r); return; } g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+function objLabel(o){ return OBJ_CN[o.n] || o.n || '?'; }
+function objSummary(){ const seen = {}; OBJ.list.forEach(o => { const k = objLabel(o); seen[k] = Math.max(seen[k] || 0, o.s); }); return Object.keys(seen).join('、'); }
+function objDraw(){
+  const g = objLayCtx, W = objLayCv.width, H = objLayCv.height, fs = Math.round(H * 0.052);
+  g.clearRect(0, 0, W, H);
+  g.textBaseline = 'alphabetic';
+  OBJ.list.slice(0, 12).forEach(o => {
+    const x = o.x * W, y = o.y * H, w = o.w * W, h = o.h * H;
+    if (w < 8 || h < 8) return;
+    const a = (0.4 + 0.6 * Math.min(1, Math.max(0, (o.s - 0.3) / 0.6))).toFixed(2), lw = Math.max(3, H * 0.009);
+    g.strokeStyle = 'rgba(130,225,255,' + a + ')'; g.lineWidth = lw; g.lineJoin = 'round';
+    if ('shadowBlur' in g){ g.shadowColor = 'rgba(70,200,255,.95)'; g.shadowBlur = H * 0.024; }
+    const c = Math.min(w, h) * 0.3;                       // corners only: a targeting box, not a plain rectangle
+    g.beginPath();
+    g.moveTo(x, y + c); g.lineTo(x, y); g.lineTo(x + c, y);
+    g.moveTo(x + w - c, y); g.lineTo(x + w, y); g.lineTo(x + w, y + c);
+    g.moveTo(x + w, y + h - c); g.lineTo(x + w, y + h); g.lineTo(x + w - c, y + h);
+    g.moveTo(x + c, y + h); g.lineTo(x, y + h); g.lineTo(x, y + h - c);
+    g.stroke();
+    if ('shadowBlur' in g) g.shadowBlur = 0;
+    const txt = objLabel(o) + ' ' + Math.round(o.s * 100);
+    g.font = 'bold ' + fs + 'px sans-serif';
+    const tw = Math.min(g.measureText(txt).width, W * 0.46), pad = fs * 0.4;
+    const by = Math.max(0, y - fs - pad * 2), bw = tw + pad * 2;
+    g.fillStyle = 'rgba(5,18,30,.74)'; roundRectObj(g, x, by, bw, fs + pad * 2, fs * 0.4); g.fill();
+    g.strokeStyle = 'rgba(130,225,255,' + a + ')'; g.lineWidth = Math.max(2, lw * 0.5); roundRectObj(g, x, by, bw, fs + pad * 2, fs * 0.4); g.stroke();
+    g.fillStyle = '#c9f3ff'; g.fillText(txt, x + pad, by + fs + pad * 0.5, tw);
+  });
+  objTex.needsUpdate = true;
+}
+function objPlace(){
+  const ptOn = ptMesh.visible && scene.background && scene.background.isColor;
+  objMesh.visible = OBJ.on && OBJ.list.length > 0 && camOn();
+  if (!objMesh.visible) return;
+  if (ptOn){                                              // VR box: the picture is a head-locked plane, so the boxes ride on it
+    objMesh.scale.copy(ptMesh.scale);
+    objMesh.position.set(0, 0, -PANEL_R + 0.004);
+    objTex.repeat.set(1, 1); objTex.offset.set(0, 0);
+  } else {                                                // picture fills the view (cropped): same crop for the boxes
+    const tH = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+    objMesh.scale.set(2 * PANEL_R * tH * camera.aspect, 2 * PANEL_R * tH, 1);
+    objMesh.position.set(0, 0, -PANEL_R + 0.004);
+    objTex.repeat.copy(videoTex.repeat); objTex.offset.copy(videoTex.offset);
+  }
+}
+async function objStart(){
+  if (!NATIVE.ok || OBJ.on || P.obj === 0) return;
+  const r = await nativeCall('obj_init', {delegate:P.dev === 1 ? 'CPU' : 'GPU'}, 30000);
+  if (!r.ok){ ERRLOG.add('obj start: ' + String(r.data || ''), 'obj'); return; }
+  OBJ.on = true; OBJ.at = 0;
+  if (r.data && r.data.warn) showToast(String(r.data.warn), 3000);
+}
+function cycleObj(){
+  cycleP('obj', 2);
+  OBJ.on = false; OBJ.at = 0; OBJ.list = []; objMesh.visible = false; objDraw();
+  OBJ.tried = P.obj === 1;                      // off: stop trying; on: start right away
+  if (P.obj === 1) objStart();
+  showToast('物体识别：' + (P.obj === 1 ? '开' : '关'), 2500);
+}
+function objTick(now){
+  if (!NATIVE.ok || P.obj === 0) return;
+  if (!OBJ.on){ if (!OBJ.tried){ OBJ.tried = true; objStart(); } return; }
+  if (OBJ.busy || document.hidden || !S.cam || video.readyState < 2) return;
+  if (now - OBJ.at < OBJ.gap) return;
+  OBJ.at = now;
+  try{ objShotCtx.drawImage(video, 0, 0, objShotCv.width, objShotCv.height); }catch(e){ return; }
+  const jpg = objShotCv.toDataURL('image/jpeg', 0.6).slice(23);
+  OBJ.busy = true;
+  nativeCall('obj_det', {jpg, ts:Math.round(now)}, 9000).then(r => {
+    OBJ.busy = false;
+    if (!r.ok || !r.data || !r.data.objs) return;
+    OBJ.list = r.data.objs; OBJ.inf = r.data.inf || 0; OBJ.dec = r.data.dec || 0;
+    objDraw();
+  });
+}
+
+const vigCv = document.createElement('canvas'); vigCv.width = vigCv.height = 128;
+{ const g = vigCv.getContext('2d'), gr = g.createRadialGradient(64, 64, 20, 64, 64, 64);
+  gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(0.55, 'rgba(0,0,0,0)'); gr.addColorStop(1, 'rgba(0,0,0,1)'); g.fillStyle = gr; g.fillRect(0, 0, 128, 128); }
+const vigMesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(vigCv), transparent:true, opacity:0, depthTest:false, depthWrite:false, fog:false}));
+vigMesh.renderOrder = 2000; vigMesh.frustumCulled = false; vigMesh.visible = false; vigMesh.position.set(0, 0, -0.3); camera.add(vigMesh);
+const _pq = new THREE.Quaternion(); let vig = 0;
+function updateVignette(dt){
+  const on = S.stereo && CMS[S.cmI] > 0;
+  if (!on){ vigMesh.visible = false; vig = 0; _pq.copy(camera.quaternion); return; }
+  const dot = Math.min(1, Math.abs(_pq.dot(camera.quaternion))); _pq.copy(camera.quaternion);
+  const speed = 2 * Math.acos(dot) * 57.3 / Math.max(dt, 0.004);        // head turn speed, deg/s
+  const target = Math.min(1, Math.max(0, (speed - 25) / 120)) * CMS[S.cmI];
+  vig += (target - vig) * (target > vig ? 0.35 : 0.06);                  // darken quickly, relax slowly
+  vigMesh.visible = vig > 0.01; vigMesh.material.opacity = vig;
+  const hh = 2 * 0.3 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * 1.2;
+  vigMesh.scale.set(hh * camera.aspect, hh, 1);
+}
+function updatePtSize(){
+  if (!ptMesh.visible){ PT.fx = PT.fy = 1; return; }
+  const va = (video.videoWidth || 16) / (video.videoHeight || 9), sc = PTS[S.ptI];
+  const w = 2 * PANEL_R * Math.tan(THREE.MathUtils.degToRad(CAMFOVS[S.cfI]) / 2) * sc;
+  ptMesh.scale.set(w, w / va, 1);
+  const tH = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  PT.fx = (w / 2) / (PANEL_R * tH * camera.aspect); PT.fy = (w / va / 2) / (PANEL_R * tH);   // hand coordinates follow the picture, so the skeleton lands on your real hand
+}
+function resetTexCrop(t){ if (t){ t.repeat.set(1, 1); t.offset.set(0, 0); } }
+function refreshBackground(){
+  const src = (N.boosting && boostTex) ? boostTex : videoTex;
+  resetTexCrop(videoTex); resetTexCrop(boostTex);        // a crop left over from the flat view must not leak into the VR-box picture (stripes / a box instead of the full picture)
+  const on = camOn();
+  env.visible = envShown(); scene.fog = (on && !boxMode()) ? null : new THREE.Fog(BG, 6, 22);
+  if (!on){ scene.background = new THREE.Color(BG); ptMesh.visible = false; PT.fx = PT.fy = 1; return; }
+  if (S.stereo && PTS[S.ptI] > 0 && src){
+    scene.background = new THREE.Color(BG);   // room around the window instead of a black void
+    if (ptMesh.material.map !== src){ ptMesh.material.map = src; ptMesh.material.needsUpdate = true; }
+    ptMesh.visible = true; updatePtSize();
+  } else { scene.background = src; ptMesh.visible = false; PT.fx = PT.fy = 1; }
+}
+function applyBackground(){ refreshBackground(); }
+function resetPanel(){
+  recenterHeading();
+  panelPivot.rotation.y = 0; panelPivot.position.y = 0.12; S.pscale = 1.15;
+  dockPivot.rotation.y = 0; dock.mesh.position.y = -0.72;
+}
+
+/* ---------- native Android bridge (exists only inside the APK) ---------- */
+const NATIVE = {ok:(typeof AndroidBridge !== 'undefined' && !!AndroidBridge.postMessage), n:0, wait:{}, apps:[], icons:{}, loaded:false, vd:-1};
+try{ if (NATIVE.ok && !localStorage.getItem('pxr_prefs')) P.wk = 2; }catch(e){}
+try{                                                                      // did the last two starts stay up for 15 seconds? if not, start safe
+  const bb = JSON.parse(localStorage.getItem('pxr_boot') || '{}'), prevN = bb.n | 0;
+  bootPrev = prevN;                                                        // counted as a start only once the app really runs (not when it is merely opened and closed on the start screen)
+  if (prevN >= 2){ SAFE = true; SAFE_ORIG = {wk:P.wk, nconv:P.nconv, roi:P.roi}; P.wk = 0; P.nconv = 0; P.roi = 0; }
+}catch(e){}
+            // first start of the APK: use the hand model inside the app
+function nativeCall(op, extra, ms){
+  return new Promise(res => {
+    const id = ++NATIVE.n; NATIVE.wait[id] = res;
+    try{ AndroidBridge.postMessage(JSON.stringify(Object.assign({id, op}, extra || {}))); }catch(e){ delete NATIVE.wait[id]; res({ok:false}); return; }
+    setTimeout(() => { if (NATIVE.wait[id]){ delete NATIVE.wait[id]; res({ok:false, data:'超时'}); } }, ms || 10000);
+  });
+}
+async function loadIcons(){
+  for (const a of NATIVE.apps){
+    if (NATIVE.icons[a.p]) continue;
+    const m = await nativeCall('icon', {pkg:a.p});
+    if (m.ok && m.data){ const img = new Image(); img.onload = () => { NATIVE.icons[a.p] = img; panel.dirty = true; }; img.src = 'data:image/png;base64,' + m.data; }
+  }
+}
+function nativeInit(){
+  if (!NATIVE.ok) return;
+  AndroidBridge.onmessage = e => {
+    let m; try{ m = JSON.parse(e.data); }catch(err){ return; }
+    const w = NATIVE.wait[m.id]; if (w){ delete NATIVE.wait[m.id]; w(m); }
+  };
+  nativeCall('apps').then(m => { if (m.ok){ NATIVE.apps = m.data || []; NATIVE.loaded = true; invalidateUI(); loadIcons(); } });
+}
+window.pxrBack = () => {                 // Android back button: close the browser / leave an app first
+  if (winOpen('nweb')){ nbNav('back'); return true; }
+  if (N.webOpen){ closeWeb(); return true; }
+  if (S.mode !== 'home'){ setMode('home'); return true; }
+  return false;
+};
+
+/* ---------- app panel (Quest Home style) ---------- */
+const PW = 1024, PH = 589, PBODY = 563;   // PBODY = height of the panel body; the strip below it holds the drag bar
+const NAV = [['all','🏠','首页','首页'], ['media','🎬','娱乐','娱乐与游戏'], ['tools','🧰','工具','工具与窗口'], ['phone','📱','本机应用','本机应用'], ['web','🌐','网页','网站'], ['settings','⚙','设置','设置']];
+const GRAY = ['#56565e','#38383e'];
+const CARDS = {
+  shoot:   {icon:'🎯', t:'打靶',      sub:() => '游戏',  g:['#ff7a6b','#b8372a'], fn:() => setMode('shoot')},
+  gallery: {icon:'🖼', t:'展示厅',  sub:() => '应用',  g:['#5a95ff','#2a4fa8'], fn:() => setMode('gallery')},
+  mr:      {icon:'📷', t:'真实画面 (MR)', sub:() => S.mr ? '已开启' : '已关闭', on:() => S.mr, g:GRAY, fn:toggleMR},
+  split:   {icon:'🥽', t:'VR 分屏',    sub:() => S.stereo ? '已开启' : '已关闭', on:() => S.stereo, g:GRAY, fn:toggleSplit},
+  ipd:     {icon:'↔', t:'瞳距',       sub:() => Math.round(S.ipd*1000) + ' mm', g:GRAY, fn:cycleIPD},
+  quality: {icon:'✨', t:'画质',    sub:() => QNAMES[S.qi], g:GRAY, fn:cycleQuality},
+  night:   {icon:'🌙', t:'暗光模式',      sub:() => NMODES[N.mode] + (N.boosting ? ' ×' + N.gain.toFixed(1) : ''), on:() => N.boosting, g:GRAY, fn:cycleNight},
+  torch:   {icon:'🔦', t:'手电筒',        sub:() => N.torchOK ? TMODES[N.tm] : '不支持', on:() => N.torchOn, g:GRAY, fn:cycleTorch},
+  center:  {icon:'⌖', t:'重新居中',  sub:() => '重置位置', g:GRAY, fn:resetPanel},
+  cinema:  {icon:'🍿', t:'影院',      sub:() => '暗室大屏', g:['#ff9a5a','#b3361f'], fn:() => setMode('cinema')},
+  v360:    {icon:'🎬', t:'360° 视频',  sub:() => '文件 / 演示', g:['#b36bff','#5a2aa8'], fn:() => setMode('v360')},
+  wcam:    {icon:'📹', t:'摄像头窗口', sub:() => winOpen('cam') ? '已开启' : '已关闭', on:() => winOpen('cam'), g:['#ff8fb1','#b8325f'], fn:() => toggleWin('cam')},
+  wclock:  {icon:'⏱', t:'时钟',       sub:() => winOpen('clock') ? '已开启' : '计时', on:() => winOpen('clock'), g:['#ffcf5a','#b07a12'], fn:() => toggleWin('clock')},
+  wweb:    {icon:'🌐', t:'VR 内浏览器', sub:() => winOpen('nweb') ? '已开启' : 'YouTube • 脸书', on:() => winOpen('nweb'), g:['#8d6bff','#4a2fb8'], fn:() => { const w = wins.find(v => v.type === 'nweb'); if (w) closeWin(w); else openNativeWeb('https://cn.bing.com/'); }},
+  wkb:     {icon:'⌨', t:'键盘', sub:() => winOpen('kb') ? '已开启' : '在 VR 里打字', on:() => winOpen('kb'), g:['#6c8cff','#33449e'], fn:() => toggleKb()},
+  wcalc:   {icon:'🧮', t:'计算器', sub:() => winOpen('calc') ? '已开启' : '悬浮窗口', on:() => winOpen('calc'), g:['#5fd0c4','#1c7a70'], fn:() => toggleWin('calc')}
+};
+const TABS = {all:['wweb','cinema','v360','mr','wcam','wkb'], media:['cinema','v360','gallery','shoot'], tools:['wweb','wcam','wkb','wclock','wcalc','mr','split','night','torch','ipd','quality','center']};
+
+const SET_CATS = [
+  ['view', '画面与摄像头', ['mr','pt','obj','quality','night','torch','camq','cf','camfps']],
+  ['vr',   'VR Box',      ['split','ipd','sep','vf','comfort','lens','boxfit','dof','stab']],
+  ['hand', '手与控制', ['sel','pinch','gest','slop','pokes','airD','ptr','smooth','hv','gs','two','gaze']],
+  ['sys',  '系统',        ['guide','pri','dev','wk','nconv','roi','dres','rate','webfps','hud','errlog','nv','reset']]
+];
+const SET_PER = 14;
+let setCat = 'view';
+const setItems = () => { const c = SET_CATS.find(q => q[0] === setCat) || SET_CATS[0]; return c[2].map(id => SETS.find(q => q.id === id)).filter(Boolean); };
+const SETS = [
+  {id:'mr',      t:'真实画面 (MR)',        v:() => S.mr ? '开' : '关',          on:() => S.mr,       fn:toggleMR},
+  {id:'split',   t:'VR 分屏',           v:() => S.stereo ? '开' : '关',      on:() => S.stereo,   fn:toggleSplit},
+  {id:'ipd',     t:'瞳距',              v:() => Math.round(S.ipd*1000) + ' mm', on:() => false,      fn:cycleIPD},
+  {id:'sep',     t:'左右画面间距',     v:() => Math.round(S.sep*100) + '%',    on:() => false,      fn:cycleSep},
+  {id:'pt',      t:'VR Box 里的摄像头画面',   v:() => PT_N[S.ptI],                    on:() => false,      fn:cyclePT},
+  {id:'comfort', t:'防晕',          v:() => CM_N[S.cmI],                    on:() => S.cmI > 0, fn:cycleCM},
+  {id:'camq',   t:'摄像头分辨率',     v:() => CQS[S.cqI][2],                  on:() => false,      fn:cycleCQ},
+  {id:'cf',      t:'真实摄像头视角',        v:() => CAMFOVS[S.cfI] + '°',           on:() => false,      fn:cycleCF},
+  {id:'vf',      t:'VR Box 视角',       v:() => VFOVS[S.vfI] + '°',             on:() => false,      fn:cycleVF},
+  {id:'quality', t:'画质',           v:() => QNAMES[S.qi],                   on:() => false,      fn:cycleQuality},
+  {id:'gaze',    t:'屏幕中心指针',    v:() => GAZE_N[P.gaze],                 on:() => P.gaze > 0, fn:cycleGaze},
+  {id:'night',   t:'暗光模式',             v:() => NMODES[N.mode],                 on:() => N.mode > 0, fn:cycleNight},
+  {id:'torch',   t:'手电筒',               v:() => N.torchOK ? TMODES[N.tm] : '不支持', on:() => N.torchOn, fn:cycleTorch},
+  {id:'ptr',     t:'手部指向位置',        v:() => PTR_N[P.ptr],                   on:() => false,      fn:cyclePtr},
+  {id:'smooth',  t:'指针平滑度',  v:() => SMOOTH[P.smooth][2],            on:() => false,      fn:cycleSmooth},
+  {id:'rate',    t:'手部追踪频率',     v:() => RATE_N[P.rate],                 on:() => false,      fn:cycleRate},
+  {id:'airD',    t:'空中触摸方向',        v:() => P.airD === 0 ? '往前伸' : '朝摄像头', on:() => false, fn:cycleAirD},
+  {id:'dof',     t:'头部追踪',        v:() => DOF_N[P.dof],                   on:() => P.dof > 0,  fn:cycleDof},
+  {id:'lens',    t:'VR Box 镜片补偿',   v:() => LENS_N[P.lens],                  on:() => P.lens > 0, fn:cycleLens},
+  {id:'hv',      t:'手部样式',            v:() => HV_N[P.hv],                      on:() => false,      fn:cycleHv},
+  {id:'pri',     t:'画面流畅 / 跟手优先', v:() => PRI_N[P.pri],                     on:() => P.pri > 0,  fn:cyclePri},
+  {id:'gs',      t:'拖动时面板跟手',     v:() => GS_N[P.gs],                      on:() => false,      fn:cycleGs},
+  {id:'webfps',  t:'VR 里网页帧率',     v:() => WEBFPS[P.webfps] + ' fps',       on:() => false,      fn:cycleWebFps},
+  {id:'camfps',  t:'摄像头帧率',         v:() => CAMFPS[P.camfps] + ' fps',       on:() => false,      fn:cycleCamFps},
+  {id:'dres',    t:'手部检测分辨率',   v:() => DRES_N[P.dres],                  on:() => false,      fn:cycleDres},
+  {id:'roi',     t:'只检测手周围 (实验)', v:() => P.roi ? '开' : '关',        on:() => P.roi > 0,  fn:cycleRoi},
+  {id:'nconv',   t:'图像转换送检测器 (原生)', v:() => P.nconv ? '辅助线程' : '主线程', on:() => P.nconv > 0, fn:cycleNconv},
+  {id:'wk',      t:'手部检测独立线程/原生 (实验)',  v:() => ['关', '开', '原生'][P.wk] || '关',         on:() => P.wk > 0,   fn:cycleWk},
+  {id:'stab',    t:'防画面抖动/位移',      v:() => STAB_N[P.stab],                  on:() => false,      fn:cycleStab},
+  {id:'sel',     t:'选择方式',            v:() => SEL_N[P.sel],                    on:() => false,      fn:cycleSel},
+  {id:'pokes',   t:'空中触摸灵敏度',        v:() => POKE_N[P.pokeS],                 on:() => false,      fn:cyclePokeS},
+  {id:'gest',    t:'手势稳定',          v:() => GEST_N[P.gest],                 on:() => false,      fn:cycleGest},
+  {id:'pinch',   t:'捏合灵敏度',        v:() => PINCH_SETS[P.pinch][2],         on:() => false,      fn:cyclePinch},
+  {id:'dev',     t:'追踪处理器',    v:() => DEV_N[P.dev] + (delegate === 'GPU' || delegate === 'CPU' ? ' (' + delegate + ')' : ''), on:() => false, fn:cycleDev},
+  {id:'two',     t:'双手缩放',           v:() => P.two ? '开' : '关',          on:() => P.two > 0, fn:cycleTwo},
+  {id:'nv',      t:'原生 VR 屏幕 (实验)', v:() => NATIVE.ok ? '点击打开' : '只能在 APK 应用里使用', on:() => false, fn:openNativeVR},
+  {id:'hud',     t:'屏幕调试信息',  v:() => HUD_N[P.hud],                 on:() => P.hud > 0,  fn:cycleHud},
+  {id:'obj',     t:'物体识别 (实验)',  v:() => P.obj === 1 ? '开' : '关',      on:() => P.obj === 1, fn:cycleObj},
+  {id:'slop',    t:'按钮命中容错',    v:() => SLOP_N[P.slop] + ' ' + HIT_SLOP + 'px', on:() => false, fn:cycleSlop},
+  {id:'boxfit',  t:'一键盒子适配',    v:() => '点击自动调好',           on:() => false,      fn:boxFit},
+  {id:'guide',   t:'使用指南（中文）',  v:() => '点击查看',              on:() => false,      fn:openGuide},
+  {id:'errlog',  t:'最近的错误', v:() => ERRLOG.list().length + ' 条 (点击查看)', on:() => false, fn:toggleErrLog},
+  {id:'reset',   t:'重置设置',    v:() => '点击重置',                on:() => false,      fn:resetSettings}
+];
+function drawSettings(x, ui, hv, pr){
+  x.textBaseline = 'alphabetic';
+  // category chips
+  let cx0 = 262;
+  SET_CATS.forEach(c => {
+    const act = c[0] === setCat, id = 'scat:' + c[0];
+    x.font = (act ? 'bold ' : '') + '19px sans-serif';
+    const w = Math.max(96, Math.ceil(x.measureText(c[1]).width) + 36);
+    ui.reg(id, cx0, 100, w, 40, () => { setCat = c[0]; S.page = 0; invalidateUI(); });
+    x.fillStyle = act ? '#eef1ff' : (pr === id ? 'rgba(255,255,255,.28)' : (hv === id ? 'rgba(255,255,255,.18)' : 'rgba(255,255,255,.08)'));
+    roundRect(x, cx0, 100, w, 40, 20); x.fill();
+    x.fillStyle = act ? '#1b1d27' : '#d8d8e0'; x.textAlign = 'center'; x.fillText(c[1], cx0 + w/2, 127, w - 12);
+    cx0 += w + 10;
+  });
+  const items = setItems();
+  items.slice(S.page*SET_PER, S.page*SET_PER + SET_PER).forEach((s, i) => {
+    const col = i < 7 ? 0 : 1, row = i % 7;
+    const rx = 262 + col*374, ry = 158 + row*56, rw = 360, rh = 50;
+    ui.reg('set:' + s.id, rx, ry, rw, rh, s.fn);
+    const isH = hv === 'set:' + s.id, isP = pr === 'set:' + s.id;
+    x.fillStyle = isP ? 'rgba(255,255,255,.22)' : (isH ? 'rgba(255,255,255,.15)' : 'rgba(255,255,255,.07)');
+    roundRect(x, rx, ry, rw, rh, 18); x.fill();
+    x.fillStyle = '#fff'; x.font = '20px sans-serif'; x.textAlign = 'left';
+    x.fillText(s.t, rx + 16, ry + 32, 176);
+    const on = s.on(), pw = 148, px = rx + rw - pw - 8;
+    x.fillStyle = on ? '#2e9e6b' : 'rgba(255,255,255,.13)'; roundRect(x, px, ry + 7, pw, 36, 18); x.fill();
+    x.fillStyle = '#fff'; x.font = '18px sans-serif'; x.textAlign = 'center';
+    x.fillText(s.v(), px + pw/2, ry + 31, pw - 14);
+    if (isH){ x.strokeStyle = '#fff'; x.lineWidth = 2.5; roundRect(x, rx+1.5, ry+1.5, rw-3, rh-3, 17); x.stroke(); }
+  });
+}
+const G_PHONE = ['#4a6cf7','#2a3f9e'], G_WEB = ['#2bb3a3','#146d63'];
+function getCards(tab){
+  if (tab === 'phone' && NATIVE.ok){
+    const l = NATIVE.apps.map(a => ({id:'n:' + a.p, icon:'📱', img:NATIVE.icons[a.p], t:a.n, sub:() => '打开应用', g:G_PHONE,
+      fn:() => {
+        showToast('正在打开 ' + a.n + '…', 2500);
+        nativeCall('launch', {pkg:a.p}).then(m => { if (!m.ok) showToast('打不开：' + String(m.data || '').slice(0, 80), 5000); });
+      }}));
+    if (!NATIVE.loaded) l.push({id:'nload', icon:'⏳', t:'正在加载应用列表…', sub:() => '', g:GRAY, fn:() => {}});
+    return l;
+  }
+  if (tab === 'phone'){
+    const l = APPS.concat(customApps).map((a, i) => ({id:'app' + i, icon:a.i || '📱', t:a.n, sub:() => a.custom ? '我的应用' : '打开应用', g:G_PHONE, fn:() => launchApp(a)}));
+    l.push({id:'addapp', icon:'＋', t:'添加应用', sub:() => '名称 + 链接', g:GRAY, fn:addApp});
+    if (customApps.length) l.push({id:'clrapp', icon:'🗑', t:'清空已添加', sub:() => customApps.length + ' 条', g:GRAY, fn:clearApps});
+    return l;
+  }
+  if (tab === 'web'){
+    const l = WEBS.concat(customWebs).map((w, i) => ({id:'web' + i, icon:w.i || '🌐', t:w.n, sub:() => w.custom ? '我的网站' : '网站', g:G_WEB, fn:() => openWeb(w.url)}));
+    l.push({id:'openurl', icon:'⌨', t:'输入 URL', sub:() => '输入网址', g:GRAY, fn:askWeb});
+    l.push({id:'addweb', icon:'＋', t:'添加网站', sub:() => '保存为按钮', g:GRAY, fn:addWeb});
+    if (customWebs.length) l.push({id:'clrweb', icon:'🗑', t:'清空已添加', sub:() => customWebs.length + ' 条', g:GRAY, fn:clearWebs});
+    return l;
+  }
+  return TABS[tab].filter(id => id !== 'wweb' || NATIVE.ok).map(id => Object.assign({id}, CARDS[id]));
+}
+function drawPanel(x, ui){
+  const hv = ui.hover, pr = ui.press;
+  x.clearRect(0, 0, PW, PH);
+  x.textBaseline = 'alphabetic';
+
+  // grab handle under the panel (pinch it, or make a fist anywhere on the panel, to drag)
+  ui.reg('grab', 180, PBODY - 20, 664, PH - PBODY + 20, null);
+  x.fillStyle = (hv === 'grab') ? 'rgba(255,255,255,.95)' : 'rgba(255,255,255,.5)';
+  roundRect(x, 442, PBODY + 8, 140, 12, 6); x.fill();
+
+  // body
+  glassBg(x, PW, PBODY, 44, 0.95);
+  x.fillStyle = 'rgba(255,255,255,.08)'; x.fillRect(250, 120, 2, PBODY - 200);          // thin divider between the menu and the apps
+
+  // sidebar
+  x.textAlign = 'left'; x.fillStyle = '#fff'; x.font = 'bold 34px sans-serif';
+  x.fillText('应用', 48, 102);
+  const nav = (id, icon, label, y, active, fn, h) => {
+    ui.reg(id, 24, y, 212, h, fn);
+    if (active || hv === id){
+      x.fillStyle = pr === id ? 'rgba(255,255,255,.30)' : (active ? 'rgba(255,255,255,.20)' : 'rgba(255,255,255,.09)');
+      roundRect(x, 24, y, 212, h, h/2); x.fill();
+      if (active){ x.fillStyle = '#7fb2ff'; roundRect(x, 24, y + h/2 - 11, 5, 22, 3); x.fill(); }
+    }
+    x.fillStyle = '#fff'; x.font = '22px sans-serif'; x.fillText(icon, 46, y + h/2 + 8);
+    x.font = '21px sans-serif'; x.fillText(label, 84, y + h/2 + 8);
+  };
+  NAV.forEach((n, i) => nav('nav:' + n[0], n[1], n[2], 128 + i*50, S.tab === n[0], () => { S.tab = n[0]; S.page = 0; invalidateUI(); }, 44));
+  x.fillStyle = 'rgba(255,255,255,.12)'; x.fillRect(32, 440, 196, 2);
+  nav('side:ctr', '⌖', '重新居中', 462, false, resetPanel, 44);
+
+  // header
+  const title = NAV.find(n => n[0] === S.tab)[3];
+  x.fillStyle = '#d4d4da'; x.font = '26px sans-serif'; x.fillText(title, 262, 86);
+  const label = !S.cam ? '没有摄像头' : (S.mr ? '退出 MR' : '进入 MR');
+  ui.reg('mrbtn', 770, 48, 226, 54, toggleMR);
+  x.fillStyle = pr === 'mrbtn' ? '#6a6a74' : (hv === 'mrbtn' ? '#55555e' : (S.mr ? '#2e9e6b' : '#3d3d43'));
+  roundRect(x, 770, 48, 226, 54, 27); x.fill();
+  x.fillStyle = '#fff'; x.font = '23px sans-serif'; x.textAlign = 'center'; x.fillText(label, 883, 84);
+
+  // cards
+  const isSet = S.tab === 'settings';
+  const allCards = isSet ? [] : getCards(S.tab), pages = isSet ? Math.max(1, Math.ceil(setItems().length / SET_PER)) : Math.max(1, Math.ceil(allCards.length / 6));
+  S.page = clamp(S.page, 0, pages - 1);
+  allCards.slice(S.page*6, S.page*6 + 6).forEach((c, i) => {
+    const col = i % 3, row = Math.floor(i/3);
+    const cx = 262 + col*254, cy = 118 + row*218, cw = 226, ch = 196;
+    ui.reg('card:' + c.id, cx, cy, cw, ch, c.fn);
+    const isH = hv === 'card:' + c.id, isP = pr === 'card:' + c.id;
+    const on = c.on && c.on();
+    const gr = isP ? -4 : (isH ? 5 : 0), tx = cx + 14 - gr, ty = cy + 4 - gr, tw = cw - 28 + gr*2, th = 128 + gr*2;      // the tile grows a little under the cursor
+    x.fillStyle = 'rgba(0,0,0,.30)'; roundRect(x, tx + 2, ty + 7, tw - 4, th, 28); x.fill();                 // soft drop shadow (no blur: blur is slow on phones)
+    const g = x.createLinearGradient(0, ty, 0, ty + th);
+    g.addColorStop(0, on ? '#3ecf8e' : c.g[0]); g.addColorStop(1, on ? '#1f8f5f' : c.g[1]);
+    x.fillStyle = g; roundRect(x, tx, ty, tw, th, 28); x.fill();
+    const gl = x.createLinearGradient(0, ty, 0, ty + th * 0.55);                     // glossy highlight on the top half
+    gl.addColorStop(0, 'rgba(255,255,255,.22)'); gl.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = gl; roundRect(x, tx, ty, tw, th * 0.55, 28); x.fill();
+    if (isP){ x.fillStyle = 'rgba(0,0,0,.22)'; roundRect(x, tx, ty, tw, th, 28); x.fill(); }
+    x.fillStyle = '#fff'; x.font = '58px sans-serif'; x.textAlign = 'center';
+    if (c.img) x.drawImage(c.img, cx + cw/2 - 44, ty + th/2 - 44, 88, 88); else x.fillText(c.icon, cx + cw/2, ty + th/2 + 20);
+    x.font = 'bold 23px sans-serif'; x.fillStyle = isH ? '#fff' : '#e8e8ee'; x.fillText(c.t, cx + cw/2, cy + 166, cw - 16);
+    x.font = '18px sans-serif'; x.fillStyle = on ? '#6ee7b0' : '#9a9aa6'; x.fillText(c.sub(), cx + cw/2, cy + 190, cw - 16);
+    if (isH){ x.strokeStyle = '#fff'; x.lineWidth = 3.5; roundRect(x, tx, ty, tw, th, 28); x.stroke(); }
+  });
+
+  if (isSet) drawSettings(x, ui, hv, pr);
+
+  // page buttons (only when a tab has more than six cards)
+  if (pages > 1){
+    const pbtn = (id, ch, px, on, fn) => {
+      ui.reg(id, px, 50, 50, 46, on ? fn : null);
+      x.fillStyle = !on ? 'rgba(255,255,255,.06)' : (pr === id ? '#6a6a74' : (hv === id ? '#55555e' : '#3d3d43'));
+      roundRect(x, px, 50, 50, 46, 23); x.fill();
+      x.fillStyle = on ? '#fff' : 'rgba(255,255,255,.3)'; x.font = '26px sans-serif'; x.textAlign = 'center'; x.fillText(ch, px + 25, 84);
+    };
+    pbtn('pgprev', '‹', 590, S.page > 0, () => { S.page--; invalidateUI(); });
+    x.fillStyle = '#d4d4da'; x.font = '20px sans-serif'; x.textAlign = 'center'; x.fillText((S.page+1) + '/' + pages, 665, 82);
+    pbtn('pgnext', '›', 690, S.page < pages - 1, () => { S.page++; invalidateUI(); });
+  }
+
+  // resize grip (bottom-right) — pinch and drag to scale the panel
+  ui.reg('resize', PW-64, PBODY-64, 60, 60, null);
+  x.strokeStyle = (hv === 'resize') ? '#fff' : 'rgba(255,255,255,.55)'; x.lineWidth = 5; x.lineCap = 'round';
+  for (let i = 0; i < 3; i++){
+    x.beginPath(); x.moveTo(PW-16-i*10, PBODY-14); x.lineTo(PW-16, PBODY-14-i*10); x.stroke();
+  }
+}
+const panel = makeUI(PW, PH, 1.5, drawPanel);
+
+function curvedGeo(wM, hM, R){
+  const L = wM / R;
+  const g = new THREE.CylinderGeometry(R, R, hM, 32, 1, true, Math.PI - L/2, L);
+  const uv = g.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setX(i, 1 - uv.getX(i));   // un-mirror when seen from inside
+  return g;
+}
+let builtScale = S.pscale;
+const panelPivot = new THREE.Group(); panelPivot.position.y = 0.12; heading.add(panelPivot);
+panel.mesh = new THREE.Mesh(curvedGeo(BASE_W*S.pscale, BASE_H*S.pscale, PANEL_R), panel.mat);
+panel.mesh.userData.ui = panel;
+panelPivot.add(panel.mesh);
+function syncPanelGeo(){
+  if (Math.abs(S.pscale - builtScale) < 0.004) return;
+  const g = curvedGeo(BASE_W*S.pscale, BASE_H*S.pscale, PANEL_R);
+  panel.mesh.geometry.dispose(); panel.mesh.geometry = g; builtScale = S.pscale;
+}
+
+/* ---------- dock (bottom bar, draggable) ---------- */
+const DW = 1314, DH = 112;
+const DOCK = [
+  {id:'home',    icon:'🏠', c:'#4f8cff', fn:() => { S.tab = 'all'; S.page = 0; S.panelHide = false; setMode('home'); }, on:() => S.mode === 'home' && !S.panelHide},
+  {id:'panel',   icon:'🗂', c:'#5b6bd6', fn:togglePanel, on:() => S.mode === 'home' && !S.panelHide},
+  {id:'kb',      icon:'⌨', c:'#3f7fbf', fn:toggleKb,    on:() => winOpen('kb')},
+  {id:'shoot',   icon:'🎯', c:'#e5533d', fn:() => setMode('shoot'),   on:() => S.mode === 'shoot'},
+  {id:'gallery', icon:'🖼', c:'#8e5bd6', fn:() => setMode('gallery'), on:() => S.mode === 'gallery'},
+  {id:'mr',      icon:'📷', c:'#e0457b', fn:toggleMR,    on:() => S.mr},
+  {id:'split',   icon:'🥽', c:'#2b8f7a', fn:toggleSplit, on:() => S.stereo},
+  {id:'torch',   icon:'🔦', c:'#d9a521', fn:quickTorch,  on:() => N.torchOn},
+  {id:'set',     icon:'⚙', c:'#6b7280', fn:() => { S.tab = 'settings'; S.page = 0; S.panelHide = false; setMode('home'); }, on:() => false}
+];
+function drawDock(x, ui){
+  const hv = ui.hover, pr = ui.press;
+  x.clearRect(0, 0, DW, DH);
+  x.textBaseline = 'alphabetic';
+  ui.reg('dockbg', 0, 0, DW, DH, null);     // registered first = lowest priority; grabbing it drags the dock
+  glassBg(x, DW, DH, 56, 0.95, hv === 'dockbg');
+  // clock
+  x.fillStyle = 'rgba(255,255,255,.14)'; x.beginPath(); x.arc(62, 56, 30, 0, Math.PI*2); x.fill();
+  x.textAlign = 'center'; x.font = '30px sans-serif'; x.fillStyle = '#fff'; x.fillText('👤', 62, 67);
+  const t = new Date().toLocaleTimeString('th-TH', {hour:'2-digit', minute:'2-digit', hour12:false});
+  x.textAlign = 'left'; x.font = 'bold 28px sans-serif'; x.fillText(t, 108, 54);
+  x.font = '16px sans-serif'; x.fillStyle = N.warn ? '#ffb340' : '#a0a0aa'; x.fillText(N.warn ? '太暗了 🔦' : 'Phoenix XR', 108, 80, 120);
+  // icons
+  const icon = (id, ch, color, px, fn, on) => {
+    const s = 64, y = 22, isH = hv === 'dock:' + id, isP = pr === 'dock:' + id;
+    ui.reg('dock:' + id, px, y, s, s, fn);
+    const grow = isP ? -2 : (isH ? 4 : 0);
+    x.fillStyle = color; roundRect(x, px-grow, y-grow, s+grow*2, s+grow*2, 22); x.fill();
+    const ig = x.createLinearGradient(0, y-grow, 0, y+s/2); ig.addColorStop(0, 'rgba(255,255,255,.25)'); ig.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = ig; roundRect(x, px-grow, y-grow, s+grow*2, s/2+grow, 22); x.fill();
+    if (isH){ x.strokeStyle = '#fff'; x.lineWidth = 3; roundRect(x, px-grow, y-grow, s+grow*2, s+grow*2, 22); x.stroke(); }
+    x.textAlign = 'center'; x.fillStyle = '#fff'; x.font = '36px sans-serif'; x.fillText(ch, px + s/2, y + 47);
+    if (on){ x.fillStyle = '#fff'; x.beginPath(); x.arc(px + s/2, 102, 4, 0, Math.PI*2); x.fill(); }
+  };
+  DOCK.forEach((d, i) => icon(d.id, d.icon, d.c, 236 + i*84, d.fn, d.on()));
+  x.fillStyle = 'rgba(255,255,255,.14)'; x.fillRect(996, 26, 2, 60);
+  icon('ctr', '⌖', '#55555e', 1020, resetPanel, false);
+  x.fillStyle = 'rgba(255,255,255,.14)'; x.fillRect(1108, 26, 2, 60);
+  icon('zout', '−', '#55555e', 1132, () => zoomPanel(1/1.15), false);
+  icon('zin',  '+', '#55555e', 1216, () => zoomPanel(1.15), false);
+}
+const dock = makeUI(DW, DH, 1.5, drawDock);
+dock.mesh = new THREE.Mesh(new THREE.PlaneGeometry(1.4*DW/896, 0.175), dock.mat);
+dock.mesh.userData.ui = dock;
+dock.mesh.position.set(0, -0.72, -DOCK_R); dock.mesh.rotation.x = -0.45;
+const dockPivot = new THREE.Group(); heading.add(dockPivot);
+dockPivot.add(dock.mesh);
+setInterval(() => { dock.dirty = true; }, 20000);
+
+const toast = makeUI(512, 96, 1.5, (x) => {
+  x.clearRect(0, 0, 512, 96);
+  x.fillStyle = 'rgba(20,20,22,.94)'; roundRect(x, 0, 0, 512, 96, 48); x.fill();
+  x.fillStyle = '#fff'; x.font = '30px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'alphabetic';
+  x.fillText(N.msg, 256, 62, 460);
+});
+toast.mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.169), toast.mat);
+toast.mesh.visible = false; toast.mesh.rotation.x = -0.45;
+dockPivot.add(toast.mesh);
+
+/* ---------- floating windows (camera / clock / calculator / 360 controls) ---------- */
+const WBOOST = 1.35;   // windows are made bigger inside the VR box so their text can be read
+const WGRAB = 40;   // strip under every window that holds its drag bar
+const WIN_R = 1.9, WIN_SLOTS = [0.85, -0.85, 1.25, -1.25, 1.65, -1.65], wins = [];
+let CALC = {disp:'0', acc:null, op:null, fresh:true};
+const STOPW = {run:false, t0:0, acc:0};
+const WINDEFS = {
+  cam:   {title:'📹 摄像头',          w:480, h:322, content:drawCamWin},
+  nweb:  {title:'🌐 浏览器',     w:800, h:606, content:drawWebWin},
+  clock: {title:'⏱ 时钟',         w:480, h:330, content:drawClockWin, tick:500},
+  calc:  {title:'🧮 计算器',  w:380, h:540, content:drawCalcWin},
+  kb:    {title:'⌨ 键盘',        w:820, h:480, content:drawKbWin, y:-0.3, center:true},
+  vctl:  {title:'🎬 360° 视频',    w:640, h:176, content:drawVctlWin, tick:500, only:'v360', noClose:true},
+  cctl:  {title:'🍿 影院',         w:880, h:176, content:drawCctlWin, tick:500, only:'cinema', noClose:true}
+};
+const allUIs = () => [panel, dock].concat(wins.map(w => w.ui));
+const winVisible = w => w.d.only ? S.mode === w.d.only : S.mode !== 'v360';
+const winOpen = type => !!wins.find(w => w.type === type);
+function updateWinVis(){ wins.forEach(w => { w.ui.mesh.visible = winVisible(w); w.ui.dirty = true; }); }
+function winBtn(x, ui, id, label, bx, by, bw, bh, fn, o){
+  o = o || {};
+  const isH = ui.hover === id, isP = ui.press === id, r = Math.min(18, bh/2);
+  ui.reg(id, bx, by, bw, bh, fn);
+  x.fillStyle = isP ? '#6a6a74' : (o.on ? '#2e9e6b' : (isH ? '#55555e' : '#3d3d43'));
+  roundRect(x, bx, by, bw, bh, r); x.fill();
+  if (isH){ x.strokeStyle = '#fff'; x.lineWidth = 3; roundRect(x, bx+1.5, by+1.5, bw-3, bh-3, r-1); x.stroke(); }
+  x.fillStyle = '#fff'; x.font = (o.font || '28px') + ' sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText(label, bx + bw/2, by + bh/2 + 2, bw - 8); x.textBaseline = 'alphabetic';
+}
+function drawWin(win, x, ui){
+  const d = win.d, W = d.w, Hh = d.h, hv = ui.hover;
+  x.clearRect(0, 0, W, Hh + WGRAB); x.textBaseline = 'alphabetic';
+  ui.reg('grab', Math.max(0, W/2 - 320), Hh - 22, Math.min(W, 640), WGRAB + 22, null);     // drag bar under the window
+  x.fillStyle = hv === 'grab' ? 'rgba(255,255,255,.95)' : 'rgba(255,255,255,.5)'; roundRect(x, W/2 - 90, Hh + 12, 180, 14, 7); x.fill();
+  const clear = win.type === 'cam' || win.type === 'nweb';
+  if (!clear) glassBg(x, W, Hh, 30, 0.96);
+  x.fillStyle = 'rgba(255,255,255,.07)'; roundRect(x, 0, 0, W, 52, 26); x.fill();
+  if (clear) x.fillRect(0, 26, W, 26);
+  x.fillStyle = '#fff'; x.font = 'bold 24px sans-serif'; x.textAlign = 'left'; x.textBaseline = 'middle';
+  x.fillText(d.title, 22, 28, W - 100); x.textBaseline = 'alphabetic';
+  if (!d.noClose) winBtn(x, ui, 'close', '✕', W - 54, 6, 46, 40, () => closeWin(win), {font:'22px'});
+  d.content(x, ui, win);
+  ui.reg('resize', W - 48, Hh - 48, 48, 48, null);
+  x.strokeStyle = hv === 'resize' ? '#fff' : 'rgba(255,255,255,.55)'; x.lineWidth = 4; x.lineCap = 'round';
+  for (let i = 0; i < 3; i++){ x.beginPath(); x.moveTo(W-14-i*9, Hh-10); x.lineTo(W-10, Hh-14-i*9); x.stroke(); }
+}
+function drawCamWin(x, ui, win){
+  if (!S.cam){ x.fillStyle = 'rgba(20,20,22,.9)'; x.fillRect(0, 52, win.d.w, win.d.h - 52); x.fillStyle = '#aaa'; x.font = '24px sans-serif'; x.textAlign = 'center'; x.fillText('没有摄像头', win.d.w/2, 200); }
+}
+// browser inside VR (APK only): a real WebView runs on a private virtual display; we show its pictures here and turn pinches into touches
+const NB = {fpsSent:0, gap:66, seq:'', slow:0, desk:false, tabs:[], cur:0, sig:'', err:'', cv:null, tex:null, ctx:null, busy:false, last:0, have:false, open:false, url:'', urlT:0, tm:0, startUrl:'https://cn.bing.com/'};
+const NB_TOP = 156, NB_W = 800, NB_H = 450;                      // title 0-52, toolbar 52-108, tab strip 108-156, then the page area (800x450)
+function nativePost(op, extra){ if (!NATIVE.ok) return; try{ AndroidBridge.postMessage(JSON.stringify(Object.assign({id:0, op}, extra || {}))); }catch(e){} }
+function nbNewTab(url){
+  nativePost('nb_newtab', {url}); NB.urlT = 0;
+  NB.tabs.push({t:'', u:url}); NB.cur = NB.tabs.length - 1;          // the new tab is in front straight away
+  wins.forEach(w => { if (w.type === 'nweb') w.ui.dirty = true; });
+}
+function nbCloseTab(i, win){
+  if (NB.tabs.length <= 1){ closeWin(win); return; }
+  nativePost('nb_closetab', {i}); NB.tabs.splice(i, 1); NB.cur = Math.min(NB.cur, NB.tabs.length - 1); NB.urlT = 0; win.ui.dirty = true;
+}
+function nbToggleDesktop(){
+  NB.desk = !NB.desk; nativePost('nb_desktop', {on:NB.desk});
+  showToast(NB.desk ? '桌面模式：开（网页更宽，字更小）' : '桌面模式：关', 3000);
+  wins.forEach(w => { if (w.type === 'nweb') w.ui.dirty = true; });
+}
+function nbNav(a){ nativePost('nb_nav', {a}); }
+function nbGo(u){
+  const url = normUrl(u); if (!url){ showToast('URL 无效'); return; }
+  nativeCall('nb_open', {url, w:800, h:450}).then(m => { if (!m.ok) showToast('打不开：' + String(m.data || '').slice(0, 80), 5000); });
+}
+function nbTouch(a, cx, cy, r){
+  const now = performance.now(); if (a === 2 && now - NB.tm < 33) return; NB.tm = now;
+  nativePost('nb_touch', {a, x:clamp((cx - r.x) / r.w, 0, 1), y:clamp((cy - r.y) / r.h, 0, 1)});
+}
+function drawWebWin(x, ui, win){
+  const W = win.d.w, Hh = win.d.h;
+  x.fillStyle = 'rgba(42,42,46,.98)'; x.fillRect(0, 52, W, 56);
+  winBtn(x, ui, 'nbback', '◀', 10, 58, 52, 44, () => nbNav('back'), {font:'22px'});
+  winBtn(x, ui, 'nbfwd', '▶', 66, 58, 52, 44, () => nbNav('forward'), {font:'22px'});
+  winBtn(x, ui, 'nbre', '⟳', 122, 58, 52, 44, () => nbNav('reload'), {font:'26px'});
+  winBtn(x, ui, 'nbkb', '⌨', 178, 58, 52, 44, toggleKb, {font:'26px', on:winOpen('kb')});
+  winBtn(x, ui, 'nbdt', '🖥', 234, 58, 52, 44, nbToggleDesktop, {font:'24px', on:NB.desk});
+  ui.reg('nburl', 294, 58, W - 304, 44, () => vrPrompt('输入 URL 或搜索词（在本标签页打开）', u => { if (u) nbGo(u); }));
+  x.fillStyle = ui.hover === 'nburl' ? '#4a4a50' : '#18181b'; roundRect(x, 294, 58, W - 304, 44, 22); x.fill();
+  x.fillStyle = '#d0d0d6'; x.font = '21px sans-serif'; x.textAlign = 'left'; x.textBaseline = 'middle';
+  const curTab = NB.tabs[NB.cur];
+  x.fillText((curTab && curTab.u) || NB.url || '点击输入网址', 312, 81, W - 340); x.textBaseline = 'alphabetic';
+  // tab strip
+  x.fillStyle = 'rgba(30,30,33,.98)'; x.fillRect(0, 108, W, 48);
+  const nt = Math.max(1, NB.tabs.length), tw = Math.min(190, (W - 74) / nt);
+  NB.tabs.forEach((t, i) => {
+    const bx = 8 + i*(tw + 4), on = i === NB.cur, hv = ui.hover === 'nbt' + i;
+    ui.reg('nbt' + i, bx, 112, tw, 40, () => { nativePost('nb_switch', {i}); NB.cur = i; ui.dirty = true; });
+    x.fillStyle = on ? '#3d3d45' : (hv ? '#34343b' : '#26262b'); roundRect(x, bx, 112, tw, 40, 12); x.fill();
+    if (on){ x.fillStyle = '#6ea8ff'; x.fillRect(bx + 10, 148, tw - 20, 3); }
+    let name = t.t || ''; if (!name){ try{ name = new URL(t.u).hostname.replace(/^(www|m)\./, ''); }catch(e){ name = '新标签页'; } }
+    x.fillStyle = on ? '#fff' : '#b8b8c0'; x.font = '19px sans-serif'; x.textAlign = 'left'; x.textBaseline = 'middle';
+    x.fillText(name, bx + 12, 133, tw - 52); x.textBaseline = 'alphabetic';
+    const cx = bx + tw - 34, hx = ui.hover === 'nbx' + i;
+    ui.reg('nbx' + i, cx, 116, 30, 32, () => nbCloseTab(i, win));
+    x.fillStyle = hx ? '#ff6b6b' : 'rgba(255,255,255,.55)'; x.font = '20px sans-serif'; x.textAlign = 'center'; x.fillText('✕', cx + 15, 139);
+  });
+  if (NB.tabs.length < 6) winBtn(x, ui, 'nbnew', '＋', 8 + NB.tabs.length*(tw + 4), 112, 44, 40, () => nbNewTab('https://cn.bing.com/'), {font:'26px'});
+  ui.reg('nbview', 0, NB_TOP, NB_W, NB_H, null);                    // page area: pinch = touch, drag = scroll
+  const r = ui.regions[ui.regions.length - 1];
+  r.touch = {down:(cx, cy) => nbTouch(0, cx, cy, r), move:(cx, cy) => nbTouch(2, cx, cy, r), up:(cx, cy) => nbTouch(1, cx, cy, r)};
+  if (!NB.have){
+    x.fillStyle = 'rgba(20,20,22,.97)'; x.fillRect(0, NB_TOP, NB_W, NB_H);
+    x.fillStyle = '#cfcfd6'; x.font = '24px sans-serif'; x.textAlign = 'center';
+    x.fillText(NB.msg || '正在打开浏览器…', W/2, NB_TOP + NB_H/2, W - 40);
+  }
+}
+async function pollNweb(now){
+  if (NB.busy || now - NB.last < NB.gap) return;
+  NB.busy = true; NB.last = now;
+  try{
+    if (NB.have){                                       // ask for the tiny counter first: if the page has not changed there is nothing to download, decode or upload
+      const q = await fetch('/browser/seq?' + (++NATIVE.n), {cache:'no-store'});
+      if (q.ok){ const sq = await q.text(); if (sq === NB.seq){ NB.busy = false; return; } NB.seq = sq; }
+    }
+    const r = await fetch('/browser/frame.jpg?' + (++NATIVE.n), {cache:'no-store'});
+    NB.err = r.ok ? '' : 'HTTP ' + r.status;
+    if (r.ok){
+      const bmp = await createImageBitmap(await r.blob());
+      // a smaller picture (the page is out of sight) is stretched onto the same canvas: the texture keeps its size, nothing is reallocated
+      if (bmp.width > NB.cv.width || Math.abs(bmp.width / bmp.height - NB.cv.width / NB.cv.height) > 0.02){ NB.cv.width = bmp.width; NB.cv.height = bmp.height; }
+      NB.ctx.drawImage(bmp, 0, 0, NB.cv.width, NB.cv.height); if (bmp.close) bmp.close();
+      NB.tex.needsUpdate = true;
+      if (!NB.have){ NB.have = true; wins.forEach(w => { if (w.type === 'nweb') w.ui.dirty = true; }); }
+    }
+  }catch(e){ NB.err = String(e).slice(0, 60); }
+  NB.busy = false;
+  if (!NB.have && NB.err && now - NB.urlT > 1500){ NB.urlT = now; NB.msg = '等待浏览器画面… (' + NB.err + ')'; wins.forEach(w => { if (w.type === 'nweb') w.ui.dirty = true; }); }
+  if (NB.have && now - NB.urlT > 1200){
+    NB.urlT = now;
+    nativeCall('nb_tabs').then(m => {
+      if (!m.ok || !m.data || !m.data.tabs) return;
+      const sig = JSON.stringify(m.data); if (sig === NB.sig) return;
+      NB.sig = sig; NB.tabs = m.data.tabs; NB.cur = m.data.cur || 0;
+      wins.forEach(w => { if (w.type === 'nweb') w.ui.dirty = true; });
+    });
+  }
+}
+function startNweb(win){
+  NB.have = false; NB.open = false; NB.url = ''; NB.tabs = []; NB.cur = 0; NB.sig = ''; NB.msg = '正在打开浏览器…';
+  nativePost('nb_desktop', {on:NB.desk});
+  nativeCall('nb_open', {url:NB.startUrl, w:800, h:450}, 20000).then(m => {
+    if (m.ok){ NB.open = true; }
+    else { NB.msg = '打不开：' + String(m.data || '').slice(0, 90); showToast(NB.msg, 7000); }
+    win.ui.dirty = true;
+  });
+}
+function openNativeWeb(url){
+  NB.startUrl = url || 'https://cn.bing.com/';
+  const w = wins.find(v => v.type === 'nweb');
+  if (w){ nbNewTab(NB.startUrl); showToast('打开新标签页', 1800); } else { createWin('nweb'); showToast('在网页上捏合 = 点击 • 捏合后拖动 = 滚动 • 按 ⌨ 键打字', 5000); }
+}
+function stopwatchMs(){ return STOPW.acc + (STOPW.run ? performance.now() - STOPW.t0 : 0); }
+function drawClockWin(x, ui, win){
+  const W = win.d.w, now = new Date();
+  x.textAlign = 'center'; x.fillStyle = '#fff'; x.font = 'bold 66px sans-serif';
+  x.fillText(now.toLocaleTimeString('th-TH', {hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false}), W/2, 134);
+  x.fillStyle = '#b8b8c0'; x.font = '22px sans-serif';
+  x.fillText(now.toLocaleDateString('th-TH', {weekday:'long', day:'numeric', month:'long'}), W/2, 170, W - 30);
+  const ms = stopwatchMs(), m = Math.floor(ms/60000), s = Math.floor(ms/1000) % 60, t = Math.floor(ms/100) % 10;
+  x.fillStyle = STOPW.run ? '#6ee7b0' : '#fff'; x.font = 'bold 50px sans-serif';
+  x.fillText(String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0') + '.' + t, W/2, 238);
+  winBtn(x, ui, 'sw', STOPW.run ? '停止' : '开始计时', 24, 256, 204, 56, () => {
+    if (STOPW.run){ STOPW.acc += performance.now() - STOPW.t0; STOPW.run = false; } else { STOPW.t0 = performance.now(); STOPW.run = true; }
+    win.ui.dirty = true;
+  }, {font:'24px', on:STOPW.run});
+  winBtn(x, ui, 'swr', '重置', 252, 256, 204, 56, () => { STOPW.run = false; STOPW.acc = 0; win.ui.dirty = true; }, {font:'24px'});
+}
+const fmtNum = n => { if (!isFinite(n)) return '错误'; let s = String(Number(n.toPrecision(10))); if (s.length > 12) s = n.toExponential(5); return s; };
+function calcPress(k, win){
+  const c = CALC;
+  if (c.disp === '错误' && k !== 'C') return;
+  if (/^[0-9]$/.test(k)){ c.disp = (c.fresh || c.disp === '0') ? k : (c.disp.length < 12 ? c.disp + k : c.disp); c.fresh = false; }
+  else if (k === '.'){ if (c.fresh){ c.disp = '0.'; c.fresh = false; } else if (!c.disp.includes('.')) c.disp += '.'; }
+  else if (k === 'C'){ Object.assign(c, {disp:'0', acc:null, op:null, fresh:true}); }
+  else if (k === '⌫'){ if (!c.fresh){ c.disp = c.disp.slice(0, -1); if (c.disp === '' || c.disp === '-') c.disp = '0'; } }
+  else if (k === '±'){ if (c.disp !== '0') c.disp = c.disp.startsWith('-') ? c.disp.slice(1) : '-' + c.disp; }
+  else if (k === '%'){ c.disp = fmtNum(parseFloat(c.disp)/100); c.fresh = true; }
+  else {
+    const v = parseFloat(c.disp);
+    if (c.op && !c.fresh){
+      const a = c.acc;
+      c.acc = c.op === '+' ? a + v : c.op === '−' ? a - v : c.op === '×' ? a * v : (v === 0 ? NaN : a / v);
+      c.disp = fmtNum(c.acc);
+    } else if (!c.op) c.acc = v;
+    c.op = k === '=' ? null : k; c.fresh = true;
+    if (c.disp === '错误'){ c.acc = null; c.op = null; }
+  }
+  win.ui.dirty = true;
+}
+function drawCalcWin(x, ui, win){
+  const W = win.d.w;
+  x.fillStyle = '#111114'; roundRect(x, 16, 66, W - 32, 78, 16); x.fill();
+  x.fillStyle = '#fff'; x.textAlign = 'right'; x.font = 'bold 46px sans-serif';
+  x.fillText(CALC.disp, W - 32, 124, W - 64);
+  const keys = [['C','±','%','÷'], ['7','8','9','×'], ['4','5','6','−'], ['1','2','3','+'], ['0','.','⌫','=']];
+  keys.forEach((row, r) => row.forEach((k, c) => {
+    const isOp = '÷×−+='.includes(k);
+    winBtn(x, ui, 'k' + k, k, 16 + c*89, 160 + r*72, 81, 64, () => calcPress(k, win), {font:'30px', on:isOp && CALC.op === k});
+  }));
+}
+/* ---------- VR keyboard (Thai / English), a floating window you can press with a pinch ---------- */
+const KB = {text:'', lang:'en', shift:false, title:'输入 URL 或搜索词', cb:null};
+const KB_ROWS = {
+  th:  ['ๅ/-ภถุึคตจขช', 'ๆไำพะัีรนยบล', 'ฟหกดเ้่าสวง', 'ผปแอิืทมใฝ'],
+  ths: ['+๑๒๓๔ู฿๕๖๗๘๙', '๐"ฎฑธํ๊ณฯญฐ,', 'ฤฆฏโฌ็๋ษศซ.', '()ฉฮฺ์?ฒฬฦ'],
+  en:  ['1234567890', 'qwertyuiop', 'asdfghjkl', 'zxcvbnm'],
+  ens: ['!@#$%^&*()', 'QWERTYUIOP', 'ASDFGHJKL', 'ZXCVBNM']
+};
+function kbLayout(){ return KB_ROWS[KB.lang + (KB.shift ? 's' : '')].map(r => Array.from(r)); }
+const kbLive = () => !KB.cb && NATIVE.ok && winOpen('nweb');     // keys go straight into the page's focused field
+function kbType(ch, win){ if (kbLive()){ nativePost('nb_text', {t:ch}); KB.shift = false; win.ui.dirty = true; return; } if (Array.from(KB.text).length < 150) KB.text += ch; KB.shift = false; win.ui.dirty = true; }
+async function kbPaste(win){
+  let t = '';
+  if (NATIVE.ok){ const m = await nativeCall('clip'); if (m.ok && typeof m.data === 'string') t = m.data; }
+  if (!t){ try{ t = await navigator.clipboard.readText(); }catch(e){} }
+  t = String(t || '').replace(/\r?\n/g, ' ').trim();
+  if (!t){ showToast('剪贴板为空或无法读取（先在手机上复制文本，再按粘贴）', 4000); return; }
+  if (t.length > 2000) t = t.slice(0, 2000);
+  if (kbLive()) nativePost('nb_text', {t});
+  else KB.text = Array.from(KB.text + t).slice(0, 600).join('');
+  win.ui.dirty = true; showToast('已粘贴', 1200);
+}
+function kbBack(win){ if (kbLive()){ nativePost('nb_key', {k:'backspace'}); return; } KB.text = Array.from(KB.text).slice(0, -1).join(''); win.ui.dirty = true; }
+function kbEnter(win){
+  if (kbLive()){ nativePost('nb_key', {k:'enter'}); return; }
+  const t = KB.text, cb = KB.cb; KB.text = ''; KB.cb = null; KB.shift = false;
+  if (cb) cb(t); else if (t.trim()) openWeb(t);
+  if (!KB.cb && wins.includes(win)) closeWin(win);        // a following prompt (next question) keeps the keyboard open
+  else win.ui.dirty = true;
+}
+function vrPrompt(title, cb){
+  KB.title = title; KB.cb = cb; KB.text = '';
+  let w = wins.find(v => v.type === 'kb');
+  if (!w){ w = createWin('kb'); showToast('捏合按键来打字 • 完成后按“前往”', 3500); }
+  w.ui.dirty = true;
+}
+function drawKbWin(x, ui, win){
+  const W = win.d.w, gap = 6, kh = 58, kw = (W - 32 - 11*gap) / 12;
+  x.fillStyle = '#111114'; roundRect(x, 16, 62, W - 32, 60, 14); x.fill();
+  x.textAlign = 'left'; x.textBaseline = 'middle';
+  if (KB.text){
+    let t = KB.text; x.font = '32px sans-serif';
+    while (t.length > 1 && x.measureText(t + '▏').width > W - 64) t = t.slice(1);
+    x.fillStyle = '#fff'; x.fillText(t + '▏', 30, 94);
+  } else { x.font = '26px sans-serif'; x.fillStyle = '#7d7d86'; x.fillText(kbLive() ? '直接输入到网页（先点网页里的输入框）' : KB.title, 30, 94, W - 64); }
+  x.textBaseline = 'alphabetic';
+  const rows = kbLayout();
+  rows.forEach((row, r) => {
+    const y = 134 + r*(kh + 8);
+    const side = r === 3 ? kw*1.5 : 0;
+    const total = row.length*kw + (row.length - 1)*gap + (r === 3 ? 2*(side + gap) : 0);
+    let bx = (W - total)/2;
+    if (r === 3){ winBtn(x, ui, 'kshift', '⇧', bx, y, side, kh, () => { KB.shift = !KB.shift; win.ui.dirty = true; }, {font:'30px', on:KB.shift}); bx += side + gap; }
+    row.forEach(ch => { winBtn(x, ui, 'k:' + ch, ch, bx, y, kw, kh, () => kbType(ch, win), {font:'30px'}); bx += kw + gap; });
+    if (r === 3) winBtn(x, ui, 'kback', '⌫', bx, y, side, kh, () => kbBack(win), {font:'30px'});
+  });
+  const y = 134 + 4*(kh + 8), avail = W - 16 - 64;
+  const wl = 110, wp = 56, wg = 124, wpaste = 84, ws = avail - wl - 3*wp - wg - wpaste - 6*gap;
+  let bx = 16;
+  winBtn(x, ui, 'klang', KB.lang === 'th' ? '泰语' : 'ABC', bx, y, wl, kh, () => { KB.lang = KB.lang === 'th' ? 'en' : 'th'; KB.shift = false; win.ui.dirty = true; }, {font:'26px'}); bx += wl + gap;
+  ['.', '/', '-'].forEach(ch => { winBtn(x, ui, 'k:' + ch, ch, bx, y, wp, kh, () => kbType(ch, win), {font:'30px'}); bx += wp + gap; });
+  winBtn(x, ui, 'kpaste', '📋', bx, y, wpaste, kh, () => kbPaste(win), {font:'28px'}); bx += wpaste + gap;
+  winBtn(x, ui, 'kspace', '␣', bx, y, ws, kh, () => kbType(' ', win), {font:'30px'}); bx += ws + gap;
+  winBtn(x, ui, 'kgo', '前往', bx, y, wg, kh, () => kbEnter(win), {font:'28px', on:true});
+}
+const MAX_WINS = 6;
+function gazeLocal(R){                        // where you are looking, in the frame the windows live in (yaw, height at distance R)
+  camera.getWorldDirection(_dir); _dir.applyAxisAngle(Yaxis, -heading.rotation.y);
+  const hl = Math.hypot(_dir.x, _dir.z) || 1e-3;
+  return {yaw:Math.atan2(_dir.x, -_dir.z), y:_dir.y / hl * R};
+}
+function createWin(type){
+  const d = WINDEFS[type];
+  if (type !== 'kb' && !d.only && wins.filter(v => v.type !== 'kb' && !v.d.only).length >= MAX_WINS){ showToast('最多能打开 ' + MAX_WINS + ' 个窗口，先关掉一些', 3500); return null; }
+  const win = {type, d, s:1, pivot:new THREE.Group(), tick:d.tick || 0, lt:0, slot:0};
+  win.ui = makeUI(d.w, d.h + WGRAB, 1.5, (x, u) => drawWin(win, x, u));
+  win.ui.win = win;
+  win.ui.mesh = new THREE.Mesh(new THREE.PlaneGeometry(d.w/520, (d.h + WGRAB)/520), win.ui.mat);
+  win.ui.mesh.userData.ui = win.ui;
+  win.ui.mesh.position.set(0, d.y !== undefined ? d.y : (d.only ? -0.42 : 0.12), -WIN_R);
+  win.pivot.add(win.ui.mesh);
+  if (type === 'cam'){
+    win.vmat = new THREE.MeshBasicMaterial({map:videoTex || null, color:videoTex ? 0xffffff : 0x111111, fog:false});
+    const vm = new THREE.Mesh(new THREE.PlaneGeometry(d.w/520, (d.h - 52)/520), win.vmat);
+    vm.position.set(0, -(WGRAB/2)/520, -0.003); win.ui.mesh.add(vm); win.vmesh = vm;
+  }
+  if (type === 'nweb'){
+    if (!NB.cv){ NB.cv = document.createElement('canvas'); NB.cv.width = 960; NB.cv.height = 540; NB.ctx = NB.cv.getContext('2d'); NB.ctx.fillStyle = '#000'; NB.ctx.fillRect(0, 0, 960, 540);
+      NB.tex = new THREE.CanvasTexture(NB.cv); NB.tex.magFilter = THREE.LinearFilter; applyTexFilter(NB.tex); UITEX.push(NB.tex); }
+    win.vmat = new THREE.MeshBasicMaterial({map:NB.tex, fog:false});
+    const vm = new THREE.Mesh(new THREE.PlaneGeometry(NB_W/520, NB_H/520), win.vmat);
+    vm.position.set(0, ((d.h + WGRAB)/2 - (NB_TOP + NB_H/2))/520, -0.003); win.ui.mesh.add(vm); win.vmesh = vm;
+    startNweb(win);
+  }
+  if (S.stereo){ win.s = WBOOST; win.ui.mesh.scale.setScalar(WBOOST); }
+  // a new window opens straight ahead of where you are looking now (and beside any window already there), not off to one side
+  {
+    const gz = gazeLocal(WIN_R), aw = w => (w.d.w / 520 * w.s) / WIN_R;
+    const used = wins.filter(w => !w.d.only);
+    const angd = (p, q) => Math.abs(Math.atan2(Math.sin(p - q), Math.cos(p - q)));
+    let pick = 0;
+    if (!d.only){
+      const offs = [0, 0.3, -0.3, 0.6, -0.6, 0.9, -0.9, 1.2, -1.2, 1.5, -1.5];
+      const ok = o => used.every(u => angd(-u.pivot.rotation.y, gz.yaw + o) > (aw(win) + aw(u)) / 2 + 0.05);
+      const f = offs.find(ok); pick = f === undefined ? 0 : f;
+    }
+    win.slot = pick;
+    win.pivot.rotation.y = d.only ? 0 : -(gz.yaw + pick);
+    if (d.y === undefined && !d.only) win.ui.mesh.position.y = clamp(gz.y, -0.15, 0.3);
+  }
+  heading.add(win.pivot); wins.push(win);
+  win.ui.mesh.visible = winVisible(win);
+  invalidateUI();
+  return win;
+}
+const RESTORE_T = ['cam', 'clock', 'calc'];            // simple windows come back after the app is reopened (the browser / keyboard need a fresh start)
+let winSig = '', winChk = 0, winRestored = false;
+function saveWins(){
+  if (!winRestored) return;
+  try{
+    const l = wins.filter(w => RESTORE_T.includes(w.type)).map(w => ({t:w.type, yaw:+w.pivot.rotation.y.toFixed(3), y:+w.ui.mesh.position.y.toFixed(3), s:+w.s.toFixed(2), slot:w.slot}));
+    const j = JSON.stringify(l); if (j !== winSig){ winSig = j; localStorage.setItem('pxr_wins', j); }
+  }catch(e){}
+}
+function restoreWins(){
+  try{
+    const l = JSON.parse(localStorage.getItem('pxr_wins') || '[]'); let n = 0;
+    for (const o of l){
+      if (!o || !RESTORE_T.includes(o.t) || winOpen(o.t)) continue;
+      const w = createWin(o.t); if (!w) continue;
+      if (isFinite(o.yaw)) w.pivot.rotation.y = o.yaw;
+      if (isFinite(o.y)) w.ui.mesh.position.y = o.y;
+      if (o.s > 0.3 && o.s < 3){ w.s = o.s; w.ui.mesh.scale.setScalar(o.s); }
+      if (isFinite(o.slot)) w.slot = o.slot;
+      n++;
+    }
+    if (n) showToast('恢复原来的 ' + n + ' 个窗口', 2500);
+  }catch(e){}
+  winRestored = true;
+}
+function closeWin(win){
+  if (win.type === 'kb'){ KB.cb = null; KB.text = ''; }
+  if (win.type === 'nweb'){ nativeCall('nb_close'); NB.have = false; NB.open = false; NB.url = ''; }
+  heading.remove(win.pivot);
+  win.ui.mesh.geometry.dispose(); win.ui.tex.dispose(); win.ui.mat.dispose();
+  if (win.vmesh){ win.vmesh.geometry.dispose(); win.vmat.dispose(); }
+  const i = wins.indexOf(win); if (i >= 0) wins.splice(i, 1);
+  const ti = UITEX.indexOf(win.ui.tex); if (ti >= 0) UITEX.splice(ti, 1);
+  if (grab && grab.target === win) grab = null;
+  CTX.forEach(c => { if (c.grab && c.grab.target === win) c.grab = null; });
+  invalidateUI();
+}
+function toggleKb(){ const w = wins.find(v => v.type === 'kb'); if (w) closeWin(w); else vrPrompt('输入 URL 或搜索词，然后按 前往', null); }
+function toggleWin(type){ const w = wins.find(v => v.type === type); if (w) closeWin(w); else { if (createWin(type)) showToast('捏住窗口标题栏可拖动 • 右下角可缩放', 3500); } }
+
+/* ---------- app: 360° video / photo player ---------- */
+const v360 = {kind:'demo', name:'演示画面', el:null, fin:null, tex:null, demoTex:null, mat:null, mesh:null, yaw:0, pitch:0, fov:70, base:-Math.PI/2, url:null};
+const v360g = new THREE.Group(); v360g.rotation.order = 'YXZ'; v360g.visible = false; heading.add(v360g);
+function makeDemoTex(){
+  const c = document.createElement('canvas'); c.width = 2048; c.height = 1024;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, 0, 1024);
+  g.addColorStop(0, '#0a1330'); g.addColorStop(0.49, '#2c5aa8'); g.addColorStop(0.5, '#1d2a36'); g.addColorStop(1, '#070b10');
+  x.fillStyle = g; x.fillRect(0, 0, 2048, 1024);
+  for (let i = 0; i < 260; i++){ x.fillStyle = 'rgba(255,255,255,' + (0.3 + Math.random()*0.6) + ')'; x.fillRect(Math.random()*2048, Math.random()*480, 2, 2); }
+  x.strokeStyle = 'rgba(255,255,255,.28)'; x.lineWidth = 2;
+  for (let i = 0; i <= 24; i++){ x.beginPath(); x.moveTo(i*2048/24, 0); x.lineTo(i*2048/24, 1024); x.stroke(); }
+  for (let j = 1; j < 8; j++){ x.beginPath(); x.moveTo(0, j*128); x.lineTo(2048, j*128); x.stroke(); }
+  x.fillStyle = '#fff'; x.textAlign = 'center'; x.font = 'bold 64px sans-serif';
+  for (let i = 0; i < 12; i++){ x.fillText(String(i*30) + '°', i*2048/12 + 1024/12*0 + 0, 470); }
+  x.font = 'bold 110px sans-serif'; x.fillStyle = '#ffd24a'; x.fillText('Phoenix XR 360°', 1024, 330);
+  x.font = '48px sans-serif'; x.fillStyle = '#cfd6e6'; x.fillText('按 📁 从本机选择视频/360° 图片', 1024, 580);
+  const t = new THREE.CanvasTexture(c); t.minFilter = THREE.LinearFilter; t.generateMipmaps = false;
+  return t;
+}
+function set360Tex(t){
+  if (v360.tex && v360.tex !== v360.demoTex) v360.tex.dispose();
+  v360.tex = t; v360.mat.map = t; v360.mat.needsUpdate = true;
+  wins.forEach(w => { w.ui.dirty = true; });
+}
+function ensure360(){
+  if (v360.mesh) return;
+  v360.demoTex = makeDemoTex(); v360.tex = v360.demoTex;
+  v360.mat = new THREE.MeshBasicMaterial({map:v360.demoTex, fog:false});
+  const g = new THREE.SphereGeometry(40, 40, 28); g.scale(-1, 1, 1);
+  v360.mesh = new THREE.Mesh(g, v360.mat); v360g.add(v360.mesh);
+  v360.el = document.createElement('video'); v360.el.playsInline = true; v360.el.loop = true; v360.el.setAttribute('playsinline', '');
+  v360.fin = document.createElement('input'); v360.fin.type = 'file'; v360.fin.accept = 'video/*,image/*';
+  v360.fin.onchange = () => {
+    const f = v360.fin.files && v360.fin.files[0]; v360.fin.value = ''; if (!f) return;
+    if (v360.url) URL.revokeObjectURL(v360.url);
+    v360.url = URL.createObjectURL(f); v360.name = f.name.slice(0, 30);
+    if (f.type.startsWith('image/')){
+      const img = new Image();
+      img.onload = () => {
+        const mx = Math.min(4096, renderer.capabilities.maxTextureSize), sc = Math.min(1, mx/img.width, mx/img.height);
+        const c = document.createElement('canvas'); c.width = Math.round(img.width*sc); c.height = Math.round(img.height*sc);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        const t = new THREE.CanvasTexture(c); t.minFilter = THREE.LinearFilter; t.generateMipmaps = false;
+        v360.el.pause(); v360.kind = 'image'; set360Tex(t); showToast('图片已加载', 2000);
+      };
+      img.onerror = () => showToast('打不开这张图片');
+      img.src = v360.url;
+    } else {
+      v360.el.src = v360.url; v360.el.muted = false;
+      v360.el.play().catch(() => { v360.el.muted = true; v360.el.play().catch(() => {}); });
+      const t = new THREE.VideoTexture(v360.el); t.minFilter = THREE.LinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = false;
+      v360.kind = 'video'; set360Tex(t); showToast('正在播放 ' + v360.name, 2500);
+    }
+  };
+  v360.el.addEventListener('error', () => showToast('无法播放这个视频（格式不支持/文件太大）', 4000));
+}
+function pickFile360(){
+  ensure360(); v360.picking = true;
+  if (navigator.userActivation && !navigator.userActivation.isActive){
+    N.pendingFn = () => v360.fin.click(); showToast('点屏幕 1 次以选择文件', 6000); return;
+  }
+  v360.fin.click();
+}
+function togglePlay360(){
+  if (v360.kind !== 'video') return;
+  if (v360.el.paused) v360.el.play().catch(() => {}); else v360.el.pause();
+  wins.forEach(w => { w.ui.dirty = true; });
+}
+function seek360(d){ if (v360.kind !== 'video' || !v360.el.duration) return; v360.el.currentTime = clamp(v360.el.currentTime + d, 0, v360.el.duration); }
+function zoom360(f){ v360.fov = clamp(v360.fov * f, 25, 100); }
+function reset360(){ v360.yaw = 0; v360.pitch = 0; v360.fov = baseFov(); recenterHeading(); }
+function enter360(){
+  ensure360(); v360.yaw = 0; v360.pitch = 0; v360.fov = baseFov(); v360g.visible = true; env.visible = false;
+  if (!winOpen('vctl')) createWin('vctl');
+  if (v360.kind === 'video') v360.el.play().catch(() => {});
+  showToast('捏合后拖动可旋转画面 • 双手捏合可缩放', 4000);
+}
+function leave360(){
+  v360g.visible = false; env.visible = envShown();
+  if (v360.el) v360.el.pause();
+  const w = wins.find(v => v.type === 'vctl'); if (w) closeWin(w);
+  v360.fov = baseFov(); camera.fov = baseFov(); camera.updateProjectionMatrix();
+}
+function drawVctlWin(x, ui, win){
+  const W = win.d.w, playing = v360.kind === 'video' && !v360.el.paused;
+  const B = [['rw','⏪',() => seek360(-10)], ['pp', playing ? '⏸' : '▶', togglePlay360], ['ff','⏩',() => seek360(10)], ['file','📁',pickFile360],
+             ['zi','＋',() => zoom360(0.85)], ['zo','－',() => zoom360(1/0.85)], ['rc','⟲',reset360], ['ex','🚪',() => setMode('home')]];
+  B.forEach((b, i) => winBtn(x, ui, 'v:' + b[0], b[1], 24 + i*74, 62, 66, 66, b[2], {on:b[0] === 'pp' && playing, font:'30px'}));
+  const el = v360.el, dur = (v360.kind === 'video' && el && isFinite(el.duration)) ? el.duration : 0, cur = dur ? el.currentTime : 0;
+  const tf = s => Math.floor(s/60) + ':' + String(Math.floor(s) % 60).padStart(2, '0');
+  x.fillStyle = '#b8b8c0'; x.font = '20px sans-serif'; x.textAlign = 'left';
+  x.fillText(v360.name + (dur ? '  ' + tf(cur) + ' / ' + tf(dur) : ''), 24, 152, W - 48);
+  x.fillStyle = 'rgba(255,255,255,.18)'; roundRect(x, 24, 160, W - 48, 8, 4); x.fill();
+  if (dur){ x.fillStyle = '#4f8cff'; roundRect(x, 24, 160, Math.max(8, (W - 48)*cur/dur), 8, 4); x.fill(); }
+}
+
+
+/* ---------- app: cinema (big curved screen in a dark theatre) ---------- */
+const cin = {kind:'demo', name:'演示画面', el:null, fin:null, tex:null, demoTex:null, mat:null, screen:null, room:null, url:null, s:1, z:0, dim:2, aspect:16/9, built:false, src:'video', picking:false};
+const cinG = new THREE.Group(); cinG.visible = false; heading.add(cinG);
+const CIN_DIM = [0.35, 0.65, 1], CIN_R = 9, CIN_W = 9.5;
+function makeCinemaDemo(){
+  const c = document.createElement('canvas'); c.width = 1280; c.height = 720;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, 1280, 720); g.addColorStop(0, '#1b1038'); g.addColorStop(1, '#0b2a4a');
+  x.fillStyle = g; x.fillRect(0, 0, 1280, 720);
+  const cols = ['#fff', '#ffd24a', '#3be0e0', '#39e08a', '#e05cff', '#ff4d4d', '#4f8cff'];
+  cols.forEach((cc, i) => { x.fillStyle = cc; x.fillRect(i*1280/7, 600, 1280/7, 120); });
+  x.fillStyle = '#fff'; x.textAlign = 'center'; x.font = 'bold 110px sans-serif'; x.fillText('🍿 Phoenix XR Cinema', 640, 300);
+  x.font = '46px sans-serif'; x.fillStyle = '#cfd6e6'; x.fillText('按 📁 从本机选择视频', 640, 400);
+  const t = new THREE.CanvasTexture(c); t.minFilter = THREE.LinearFilter; t.generateMipmaps = false; return t;
+}
+function buildCinemaScreen(){
+  const W = CIN_W, H = W / cin.aspect, L = W / CIN_R;
+  const g = new THREE.CylinderGeometry(CIN_R, CIN_R, H, 48, 1, true, Math.PI - L/2, L); g.scale(-1, 1, 1);
+  if (cin.screen){ cin.screen.geometry.dispose(); cin.screen.geometry = g; } else {
+    cin.mat = new THREE.MeshBasicMaterial({map:cin.tex, fog:false, color:new THREE.Color().setScalar(CIN_DIM[cin.dim])});
+    cin.screen = new THREE.Mesh(g, cin.mat); cinG.add(cin.screen);
+  }
+  applyCinemaLayout();
+}
+function applyCinemaLayout(){
+  if (!cin.screen) return;
+  cin.screen.scale.setScalar(cin.s); cin.screen.position.set(0, 0.35, cin.z);
+  cin.mat.color.setScalar(CIN_DIM[cin.dim]);
+}
+function ensureCinema(){
+  if (cin.built) return; cin.built = true;
+  cin.demoTex = makeCinemaDemo(); cin.tex = cin.demoTex;
+  const room = new THREE.Mesh(new THREE.BoxGeometry(26, 9, 34), new THREE.MeshBasicMaterial({color:0x07070c, side:THREE.BackSide, fog:false}));
+  room.position.set(0, 2.2, -4); cinG.add(room);
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(26, 34), new THREE.MeshBasicMaterial({color:0x100b12, fog:false}));
+  floor.rotation.x = -Math.PI/2; floor.position.set(0, -1.6, -4); cinG.add(floor);
+  const glow = new THREE.Mesh(new THREE.PlaneGeometry(CIN_W*1.12, CIN_W/cin.aspect*1.12), new THREE.MeshBasicMaterial({color:0x14182a, fog:false}));
+  glow.position.set(0, 0.35, -CIN_R - 0.3); cinG.add(glow);
+  buildCinemaScreen();
+  cin.el = document.createElement('video'); cin.el.playsInline = true; cin.el.loop = true; cin.el.setAttribute('playsinline', '');
+  cin.el.addEventListener('loadedmetadata', () => { if (cin.el.videoWidth){ cin.aspect = clamp(cin.el.videoWidth / cin.el.videoHeight, 1, 2.6); buildCinemaScreen(); } });
+  cin.el.addEventListener('error', () => showToast('无法播放这个视频（格式不支持/文件太大）', 4000));
+  cin.fin = document.createElement('input'); cin.fin.type = 'file'; cin.fin.accept = 'video/*';
+  cin.fin.onchange = () => {
+    setTimeout(recenterHeading, 700);
+    const f = cin.fin.files && cin.fin.files[0]; cin.fin.value = ''; if (!f) return;
+    if (cin.url) URL.revokeObjectURL(cin.url);
+    cin.url = URL.createObjectURL(f); cin.name = f.name.slice(0, 30); cinUseVideo(); cin.el.removeAttribute('crossorigin');
+    cin.el.src = cin.url; cin.el.muted = false;
+    cin.el.play().catch(() => { cin.el.muted = true; cin.el.play().catch(() => {}); });
+    const t = new THREE.VideoTexture(cin.el); t.minFilter = THREE.LinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = false;
+    if (cin.tex && cin.tex !== cin.demoTex) cin.tex.dispose();
+    cin.tex = t; cinSetMap(t); cin.kind = 'video';
+    showToast('正在播放 ' + cin.name, 2500); wins.forEach(w => { w.ui.dirty = true; });
+  };
+}
+function cinSetMap(t){ cin.mat.map = t; cin.mat.needsUpdate = true; }
+function cinUseVideo(){
+  if (cin.src === 'web'){ cin.src = 'video'; cinSetMap(cin.tex); if (cin.el && cin.el.videoWidth) cin.aspect = clamp(cin.el.videoWidth / cin.el.videoHeight, 1, 2.6); else cin.aspect = 16/9; buildCinemaScreen(); }
+}
+function cinUseWeb(){
+  if (!NATIVE.ok){ showToast('影院里打开网页只能在 APK 应用中使用', 4000); return; }
+  ensureCinema();
+  if (!winOpen('nweb')){
+    createWin('nweb'); const w = wins.find(v => v.type === 'nweb');
+    if (!w) return;
+    { w.s = 0.6; w.ui.mesh.scale.setScalar(0.6); w.ui.mesh.position.y = -0.55; }
+  }
+  if (cin.el) cin.el.pause();
+  cin.src = 'web'; cin.aspect = 16/9; cinSetMap(NB.tex); buildCinemaScreen();
+  showToast('🌐 影院屏幕显示网页 • 在小网页窗口里选片（网页播放后大屏同步显示）', 6000);
+  wins.forEach(w => { w.ui.dirty = true; });
+}
+function cinFromUrl(){
+  ensureCinema();
+  vrPrompt('粘贴视频直链 (.mp4 / .webm / .m3u8)', u => {
+    u = String(u || '').trim(); if (!/^https?:\/\//i.test(u)){ if (u) showToast('链接必须以 http:// 或 https:// 开头', 3500); return; }
+    cinUseVideo(); cin.el.crossOrigin = 'anonymous'; cin.el.src = u; cin.name = u.replace(/^https?:\/\//, '').slice(0, 30);
+    cin.el.muted = false; cin.el.play().catch(() => { cin.el.muted = true; cin.el.play().catch(() => {}); });
+    const t = new THREE.VideoTexture(cin.el); t.minFilter = THREE.LinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = false;
+    if (cin.tex && cin.tex !== cin.demoTex) cin.tex.dispose();
+    cin.tex = t; cinSetMap(t); cin.kind = 'video';
+    showToast('正在加载… 如果黑屏但有声音 = 那个网站不允许投屏，改用 🌐 按钮', 7000); wins.forEach(w => { w.ui.dirty = true; });
+  });
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !(cin.picking || v360.picking)) return;
+  setTimeout(() => { recenterHeading(); cin.picking = v360.picking = false; }, 700);      // the file picker can shift the compass reference: put the screen back in front
+});
+addEventListener('focus', () => { if (cin.picking || v360.picking) setTimeout(() => { recenterHeading(); cin.picking = v360.picking = false; }, 700); });
+function pickFileCin(){
+  ensureCinema(); cin.picking = true;
+  if (navigator.userActivation && !navigator.userActivation.isActive){ N.pendingFn = () => cin.fin.click(); showToast('点屏幕 1 次以选择文件', 6000); return; }
+  cin.fin.click();
+}
+function togglePlayCin(){ if (cin.kind !== 'video') return; if (cin.el.paused) cin.el.play().catch(() => {}); else cin.el.pause(); wins.forEach(w => { w.ui.dirty = true; }); }
+function seekCin(d){ if (cin.kind !== 'video' || !cin.el.duration) return; cin.el.currentTime = clamp(cin.el.currentTime + d, 0, cin.el.duration); }
+function sizeCin(f){ cin.s = clamp(cin.s * f, 0.55, 1.8); applyCinemaLayout(); }
+function distCin(d){ cin.z = clamp(cin.z + d, -3, 4); applyCinemaLayout(); }
+function dimCin(){ cin.dim = (cin.dim + 1) % CIN_DIM.length; applyCinemaLayout(); showToast('屏幕亮度：' + ['暗', '中', '亮'][cin.dim], 1800); }
+function enterCinema(){
+  ensureCinema(); cinG.visible = true; env.visible = false; heading.updateMatrixWorld(true);
+  if (!winOpen('cctl')) createWin('cctl');
+  if (cin.kind === 'video') cin.el.play().catch(() => {});
+  showToast('🍿 影院 • 📁 选择视频 • 双手捏合调整屏幕大小', 4500);
+}
+function leaveCinema(){
+  cinG.visible = false; env.visible = envShown();
+  if (cin.el) cin.el.pause();
+  const w = wins.find(v => v.type === 'cctl'); if (w) closeWin(w);
+}
+function drawCctlWin(x, ui, win){
+  const W = win.d.w, playing = cin.kind === 'video' && !cin.el.paused;
+  const B = [['rw','⏪',() => seekCin(-10)], ['pp', playing ? '⏸' : '▶', togglePlayCin], ['ff','⏩',() => seekCin(10)], ['file','📁',pickFileCin],
+             ['zi','＋',() => sizeCin(1.12)], ['zo','－',() => sizeCin(1/1.12)], ['nr','⇥',() => distCin(1)], ['fr','⇤',() => distCin(-1)], ['dm','💡',dimCin], ['url','🔗',cinFromUrl], ['web','🌐',cinUseWeb], ['ex','🚪',() => setMode('home')]];
+  B.forEach((b, i) => winBtn(x, ui, 'c:' + b[0], b[1], 20 + i*70, 62, 64, 64, b[2], {on:(b[0] === 'pp' && playing) || (b[0] === 'web' && cin.src === 'web'), font:'28px'}));
+  const el = cin.el, dur = (cin.kind === 'video' && el && isFinite(el.duration)) ? el.duration : 0, cur = dur ? el.currentTime : 0;
+  const tf = t => Math.floor(t/60) + ':' + String(Math.floor(t) % 60).padStart(2, '0');
+  x.fillStyle = '#b8b8c0'; x.font = '20px sans-serif'; x.textAlign = 'left';
+  x.fillText(cin.name + (dur ? '  ' + tf(cur) + ' / ' + tf(dur) : '') + '   (＋－ 大小  ⇥⇤ 近/远  🔗 视频链接  🌐 网页)', 24, 150, W - 48);
+  x.fillStyle = 'rgba(255,255,255,.18)'; roundRect(x, 24, 160, W - 48, 8, 4); x.fill();
+  if (dur){ x.fillStyle = '#4f8cff'; roundRect(x, 24, 160, Math.max(8, (W - 48)*cur/dur), 8, 4); x.fill(); }
+}
+
+/* ---------- app: shooting game ---------- */
+const targets = [];
+const tgeo = new THREE.SphereGeometry(0.28, 12, 10);
+let spawnAcc = 0;
+const scoreCanvas = document.createElement('canvas'); scoreCanvas.width = 256; scoreCanvas.height = 64;
+const scoreTex = new THREE.CanvasTexture(scoreCanvas);
+const scorePlane = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.2),
+  new THREE.MeshBasicMaterial({map:scoreTex, transparent:true, fog:false}));
+scorePlane.position.set(0, 0.95, -2.2); groups.shoot.add(scorePlane);
+function drawScore(){
+  const x = scoreCanvas.getContext('2d');
+  x.clearRect(0, 0, 256, 64); x.fillStyle = 'rgba(0,0,0,.5)'; roundRect(x, 2, 2, 252, 60, 16); x.fill();
+  x.fillStyle = '#fff'; x.font = 'bold 32px sans-serif'; x.textAlign = 'center';
+  x.fillText('得分 ' + S.score, 128, 43); scoreTex.needsUpdate = true;
+}
+function popTarget(m){
+  groups.shoot.remove(m); m.material.dispose();
+  const i = targets.indexOf(m); if (i >= 0) targets.splice(i, 1);
+}
+function spawnTarget(){
+  if (targets.length >= 6) return;
+  const a = THREE.MathUtils.degToRad((Math.random()-0.5)*80), y = (Math.random()-0.4)*1.5, R = 2.5 + Math.random()*1.5;
+  const m = new THREE.Mesh(tgeo, new THREE.MeshBasicMaterial({color:new THREE.Color().setHSL(Math.random(), 0.8, 0.6), fog:false}));
+  m.position.set(R*Math.sin(a), y, -R*Math.cos(a));
+  m.userData.born = performance.now();
+  m.userData.onClick = () => { popTarget(m); S.score++; drawScore(); };
+  groups.shoot.add(m); targets.push(m);
+}
+
+/* ---------- app: gallery ---------- */
+const galleryItems = [];
+[[new THREE.TorusKnotGeometry(0.25, 0.08, 64, 8), -36, 0.1],
+ [new THREE.IcosahedronGeometry(0.3, 0), -12, -0.1],
+ [new THREE.ConeGeometry(0.25, 0.55, 16), 12, 0.1],
+ [new THREE.BoxGeometry(0.4, 0.4, 0.4), 36, -0.1]].forEach(([geo, deg, y]) => {
+  const m = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({color:new THREE.Color().setHSL(Math.random(), 0.7, 0.55)}));
+  const a = THREE.MathUtils.degToRad(deg);
+  m.position.set(2.4*Math.sin(a), y, -2.4*Math.cos(a));
+  m.userData.spd = 0.8;
+  m.userData.onClick = () => { m.userData.spd = m.userData.spd > 1 ? 0.8 : 3; m.material.color.setHSL(Math.random(), 0.7, 0.55); };
+  groups.gallery.add(m); galleryItems.push(m);
+});
+
+/* ---------- modes ---------- */
+function togglePanel(){
+  if (S.mode !== 'home'){ S.panelHide = false; setMode('home'); return; }
+  S.panelHide = !S.panelHide; panel.mesh.visible = !S.panelHide; invalidateUI();
+  showToast(S.panelHide ? '隐藏主页面栏（按下方栏的 🗂 打开）' : '显示主页面栏', 2500);
+}
+function setMode(m){
+  const prev = S.mode; S.mode = m;
+  groups.shoot.visible = (m === 'shoot');
+  groups.gallery.visible = (m === 'gallery');
+  panel.mesh.visible = (m === 'home') && !S.panelHide;
+  recenterHeading();
+  if (m === 'v360') enter360(); else if (prev === 'v360') leave360();
+  if (m === 'cinema') enterCinema(); else if (prev === 'cinema') leaveCinema();
+  updateWinVis();
+  if (m === 'shoot'){ S.score = 0; targets.slice().forEach(popTarget); drawScore(); }
+  invalidateUI();
+}
+function setMR(on){
+  S.mr = on;
+  refreshBackground();
+}
+
+/* ---------- sensors: gyro look ---------- */
+const devQ = new THREE.Quaternion();
+const _z = new THREE.Vector3(0,0,1), _e = new THREE.Euler(), _q0 = new THREE.Quaternion(), _q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5));
+let gotOrient = false;
+const devRaw = new THREE.Quaternion(), devUse = new THREE.Quaternion(), headPos = new THREE.Vector3(), headVel = new THREE.Vector3();
+const accDev = new THREE.Vector3(); let accT = 0, accOK = false, quietT = 0;
+let rotEma = 99, stillT = 0, lastMot = 0;
+const STILL_TH = [0, 2.0, 4.5];                             // deg/s: below this the head counts as "not turning" (cheap phones drift/creep by about this much)
+function stillNow(){ return P.stab > 0 && performance.now() - lastMot < 300 && stillT > 0.25 && rotEma < STILL_TH[P.stab]; }
+function onMotion(e){
+  const r = e.rotationRate, nowM = performance.now();
+  if (r && r.alpha != null){
+    const dtm = Math.min(0.1, (nowM - lastMot) / 1000 || 0.016), m = Math.hypot(r.alpha, r.beta, r.gamma);
+    rotEma += (m - rotEma) * Math.min(1, dtm / 0.12);
+    if (rotEma < STILL_TH[Math.max(1, P.stab)] && m < STILL_TH[Math.max(1, P.stab)] * 2) stillT += dtm; else stillT = 0;
+    lastMot = nowM;
+  }
+  const a = e.acceleration;
+  if (!a || a.x == null){ accOK = false; return; }
+  accOK = true; accDev.set(a.x, a.y, a.z); accT = performance.now();
+}
+const _aw = new THREE.Vector3(), _pq2 = new THREE.Quaternion(), _fa = new THREE.Vector3(), _fb = new THREE.Vector3();
+function updateHead(dt){
+  if (!gotOrient){ devUse.copy(devQ); return; }
+  // 1) rotation: optional speed-adaptive smoothing (still head = steady picture, fast turn = no lag)
+  if (P.stab === 0) devUse.copy(devQ);
+  else {
+    const ang = devUse.angleTo(devQ), c = P.stab === 1 ? [7, 3] : [3, 1.6];
+    const k = c[0] + c[1] * ang / Math.max(dt, 0.004);
+    devUse.slerp(devQ, 1 - Math.exp(-k * dt));
+  }
+  // 2) position (experimental): integrate acceleration, with damping and a pull back to the centre so it cannot drift away
+  if (P.dof === 1 && accOK && performance.now() - accT < 200){
+    _aw.copy(accDev).applyQuaternion(devRaw);                 // device -> world (x east, y north, z up)
+    const ax = _aw.x, ay = _aw.z, az = -_aw.y;                // -> three.js world
+    const m = Math.hypot(ax, ay, az);
+    if (m < 0.18){ quietT += dt; } else quietT = 0;
+    if (m >= 0.18){ headVel.x += ax * dt; headVel.y += ay * dt; headVel.z += az * dt; }
+    headVel.multiplyScalar(Math.exp(-dt * (quietT > 0.12 ? 9 : 2.5)));
+    headPos.addScaledVector(headVel, dt);
+    headPos.multiplyScalar(Math.exp(-dt * 0.5));
+    const l = headPos.length(); if (l > 0.4) headPos.multiplyScalar(0.4 / l);
+  } else if (headPos.lengthSq() > 1e-6 || headVel.lengthSq() > 1e-6){ headPos.multiplyScalar(Math.exp(-dt * 3)); headVel.set(0,0,0); }
+  else { headPos.set(0,0,0); }
+}
+function onOrient(e){
+  if (e.alpha == null) return;
+  const o = (screen.orientation ? screen.orientation.angle : (window.orientation || 0)) * Math.PI/180;
+  _e.set(e.beta*Math.PI/180, e.alpha*Math.PI/180, -e.gamma*Math.PI/180, 'YXZ');
+  devRaw.setFromEuler(_e);
+  const prevQ = _pq2.copy(devQ), had = gotOrient;
+  devQ.setFromEuler(_e); devQ.multiply(_q1); devQ.multiply(_q0.setFromAxisAngle(_z, -o));
+  if (had){
+    const jump = prevQ.angleTo(devQ) > 0.6;        // a real head cannot turn 35 degrees between two sensor readings: the compass reference jumped (file picker, app switch)
+    if (jump || stillNow()){                       // jump, or the head is still but the sensor is creeping (drift): carry the whole scene along so the UI stays put in front of you
+      _fa.set(0, 0, -1).applyQuaternion(prevQ); _fb.set(0, 0, -1).applyQuaternion(devQ);
+      if (Math.abs(_fb.y) < 0.9) heading.rotation.y += Math.atan2(-_fb.x, -_fb.z) - Math.atan2(-_fa.x, -_fa.z);
+      if (jump) devUse.copy(devQ);
+    }
+  }
+  if (!gotOrient){ gotOrient = true; devUse.copy(devQ); recenterHeading(); }
+}
+function recenterHeading(){
+  headPos.set(0,0,0); headVel.set(0,0,0); devUse.copy(devQ);
+  camera.quaternion.copy(devQ); camera.updateMatrixWorld(true);
+  const d = new THREE.Vector3(); camera.getWorldDirection(d);
+  heading.rotation.y = Math.atan2(-d.x, -d.z);
+}
+
+/* ---------- camera + hand tracking ---------- */
+let videoTex = null, landmarker = null, lastVT = -1, frameN = 0, delegate = '-';
+let lmTwo = null, mainTwo = false, mainProbeN = 0, mainTwoAt = 0;   // the two-hand model is only asked now and then (see detectLook)
+function newHand(){ return {ok:false, x:0, y:0, tx:0, ty:0, px:0, py:0, ptx:0, pty:0, pinch:false, pinchRaw:false, pk:null, fist:false, lastSeen:0, lm:null, a:null, pp:null, n:0, F:null, SL:null, pdP:0, pdF:0, q:null}; }
+let H = null, F = null, HANDS = [], ZM = null, ZC = null;   // H / F always point at the hand currently being processed
+const D = {ms:0, inf:0, hz:0, dec:0};
+const DET = D;                  // the detection timings (a local variable named D elsewhere is a distance, so this name is used where both are needed)
+let qiCap = null;               // picture quality the auto scaler may climb back to (null = the user's own choice, nothing to restore)              // average time of one hand detection (ms)
+let lastDet = 0, detGap = 0;
+const detCv = document.createElement('canvas'); detCv.width = 384; detCv.height = 216;
+const dctx = detCv.getContext('2d');                          // (tried keeping this picture in normal memory: copying the camera picture into it then took 50 ms, so it stays on the graphics chip)
+// One-Euro filter: smooth when the hand is slow, responsive when it moves fast
+class OneEuro{
+  constructor(){ this.x = null; this.dx = 0; this.t = 0; }
+  reset(){ this.x = null; }
+  static alpha(fc, te){ const tau = 1 / (2*Math.PI*fc); return 1 / (1 + tau/te); }
+  filter(v, t, minC, beta){
+    if (this.x === null){ this.x = v; this.dx = 0; this.t = t; return v; }
+    const te = Math.max((t - this.t)/1000, 0.001); this.t = t;
+    this.dx += OneEuro.alpha(1.0, te) * ((v - this.x)/te - this.dx);
+    this.x += OneEuro.alpha(minC + beta*Math.abs(this.dx), te) * (v - this.x);
+    return this.x;
+  }
+}
+HANDS = [newHand(), newHand()];
+HANDS.forEach(h => { h.F = {x:new OneEuro(), y:new OneEuro(), px:new OneEuro(), py:new OneEuro()}; });
+H = HANDS[0]; F = H.F;
+// every frame: glide the cursor toward the latest filtered target so it moves smoothly between detections
+function easeCursor(dt){
+  const k = 1 - Math.exp(-dt / 0.035);
+  HANDS.forEach(h => {
+    if (!h.ok) return;
+    h.x += (h.tx - h.x)*k; h.y += (h.ty - h.y)*k;
+    h.px += (h.ptx - h.px)*k; h.py += (h.pty - h.py)*k;
+  });
+}
+let camBusy = false;
+async function initCamera(){
+  if (camBusy) return;                                   // never two camera starts at the same time
+  camBusy = true;
+  let caps0 = null;
+  try{
+    try{ if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop()); }catch(e){}   // release the old stream first: no leftover cameras running
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}, width:{ideal:CQS[S.cqI][0]}, height:{ideal:CQS[S.cqI][1]}, frameRate:{ideal:CAMFPS[P.camfps], min:15}}, audio:false});
+    video.srcObject = stream; await video.play();
+    N.track = stream.getVideoTracks()[0];
+    N.track.onended = () => { if (S.cam) showToast('摄像头停止了（被别的应用占用了？）回到应用重新打开', 6000); };
+    try{
+      const caps = N.track.getCapabilities ? N.track.getCapabilities() : {}; caps0 = caps;
+      N.torchOK = !!caps.torch;
+      if (caps.exposureCompensation && caps.exposureCompensation.max > 0) N.expCap = caps.exposureCompensation;
+    }catch(e){}
+    if (!boostTex){
+      boostTex = new THREE.CanvasTexture(boostCv);
+      boostTex.minFilter = THREE.LinearFilter; boostTex.magFilter = THREE.LinearFilter; boostTex.generateMipmaps = false;
+    }
+    if (!videoTex){
+      videoTex = new THREE.VideoTexture(video);
+      // upload a camera frame to the GPU only when the camera actually delivered a new one (the stock texture re-uploads on every screen frame)
+      videoTex.update = function(){ const v = this.image; if (v.readyState >= 2 && v.currentTime !== this._vt){ this._vt = v.currentTime; this.needsUpdate = true; } };
+      videoTex.minFilter = THREE.LinearFilter; videoTex.magFilter = THREE.LinearFilter; videoTex.generateMipmaps = false;
+    }
+    try{ if (caps0 && caps0.focusMode && caps0.focusMode.includes('continuous')) await N.track.applyConstraints({advanced:[{focusMode:'continuous'}]}); }catch(e){}   // keep the picture sharp as things move
+    S.cam = true;
+    N.torchOn = false; applyTorch();
+  }catch(e){ const m = $('msg'); if (m) m.textContent = '打不开摄像头：' + e.message; showToast('打不开摄像头：' + String(e && e.message || e).slice(0, 60), 6000); }
+  finally{ camBusy = false; }
+}
+let initErr = '';
+async function initHands(){
+  showToast('正在加载手部追踪模型…', 2500);
+  await initHandsRun();
+  if (delegate === 'fail') showToast('手部追踪模型加载失败 — 改用点屏幕或凝视', 7000);
+  else showToast('手部追踪就绪 (' + delegate + (wkOn ? ' 独立线程' : '') + ')', 2500);
+}
+async function initHandsRun(){
+  delegate = '-'; initErr = '';
+  try{
+    await loadMediaPipe();
+    if (P.wk === 2 && NATIVE.ok && !nhOff && !wkOffNow){          // experimental: the model inside the app
+      for (const d of (P.dev === 1 ? ['CPU'] : ['GPU','CPU'])){
+        try{ await nativeStart(d); delegate = d; wkOn = true; return; }catch(e){ initErr = String(e && e.message || e); wkNative = false; }
+      }
+      ERRLOG.add('native start: ' + initErr, 'initHands'); showToast('原生检测器无法启动：' + initErr.slice(0, 60) + ' 改用原来的方式', 5000);
+    }
+    if (P.wk && !wkOffNow){                          // experimental: run the hand model in its own thread so drawing is never blocked
+      for (const d of (P.dev === 1 ? ['CPU'] : ['GPU','CPU'])){
+        try{ await wkStart(d); delegate = d; wkOn = true; return; }catch(e){ initErr = 'worker ' + d + ': ' + (e && e.message || e); wkStop(); }
+      }
+      showToast('这台设备不支持独立线程手部检测，改用普通方式', 4500);
+    }
+    const fs = await FilesetResolver.forVisionTasks(mpLocal ? 'mp/wasm' : MP_CDN + '/wasm');
+    const model = mpLocal ? 'mp/hand_landmarker.task' : MP_MODEL_CDN;
+    const mk = (d, n) => HandLandmarker.createFromOptions(fs, {baseOptions:{modelAssetPath:model, delegate:d}, runningMode:'VIDEO', numHands:n,
+      minHandDetectionConfidence:0.3, minHandPresenceConfidence:0.3, minTrackingConfidence:0.3});
+    for (const d of (P.dev === 1 ? ['CPU'] : ['GPU','CPU'])){
+      try{
+        landmarker = await mk(d, 1);                     // one-hand model does the everyday work: a model that keeps looking for a second hand runs its slow palm finder on every picture
+        delegate = d;
+        try{ lmTwo = P.two ? await mk(d, 2) : null; }catch(e){ lmTwo = null; }
+        break;
+      }catch(e){ initErr = d + ': ' + (e && e.message || e); }
+    }
+    if (delegate === '-') delegate = 'fail';
+  }catch(e){ delegate = 'fail'; initErr = 'wasm: ' + (e && e.message || e); }
+}
+// measure scene brightness, decide digital gain / exposure / torch
+function updateLight(now){
+  if (!S.cam || video.readyState < 2) return;
+  if (now - N.lastProbe > 900){
+    N.lastProbe = now;
+    probeCtx.drawImage(video, 0, 0, 32, 18);
+    const d = probeCtx.getImageData(0, 0, 32, 18).data;
+    let sum = 0;
+    for (let i = 0; i < d.length; i += 4) sum += d[i]*0.299 + d[i+1]*0.587 + d[i+2]*0.114;
+    N.lum = sum / (d.length/4);
+    if (!N.dark && N.lum < 70) N.dark = true; else if (N.dark && N.lum > 105) N.dark = false;
+    if (N.tm === 2 && N.torchOK && !N.torchOn && N.lum < 28) setTorch(true);   // auto torch: switches on in very dark rooms
+    const wantEV = N.mode === 2 ? 1 : 0;
+    if (wantEV !== N.ev){ N.ev = wantEV; applyExposure(); }
+    let tg = 1;
+    if (N.mode === 2) tg = clamp(150 / Math.max(N.lum, 8), 1.5, 8);
+    else if (N.mode === 1 && N.dark) tg = clamp(110 / Math.max(N.lum, 8), 1.5, 6);
+    N.gainT = tg;
+    const warn = N.lum < 20 && !N.torchOn && N.torchOK;
+    if (warn !== N.warn){ N.warn = warn; dock.dirty = true; }
+  }
+  N.gain += (N.gainT - N.gain) * 0.25;
+  const b = N.gain > 1.15;
+  if (b !== N.boosting){ N.boosting = b; invalidateUI(); applyBackground(); }
+}
+// brightened copy of the camera frame (used for hand detection and, in MR, as the background)
+function boostFrame(){
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 360;
+  const w = Math.min(vw, 960), h = Math.round(w * vh / vw);
+  if (boostCv.width !== w || boostCv.height !== h){ boostCv.width = w; boostCv.height = h; }
+  if (HAS_FILTER){
+    bctx.filter = 'brightness(' + N.gain.toFixed(2) + ') contrast(1.12)';
+    bctx.drawImage(video, 0, 0, w, h);
+  } else {
+    bctx.globalCompositeOperation = 'source-over';
+    bctx.drawImage(video, 0, 0, w, h);
+    bctx.globalCompositeOperation = 'lighter';
+    for (let i = 0, n = Math.max(0, Math.round(N.gain) - 1); i < n; i++) bctx.drawImage(video, 0, 0, w, h);
+    bctx.globalCompositeOperation = 'source-over';
+  }
+  if (boostTex) boostTex.needsUpdate = true;
+  N.drawnVT = video.currentTime;
+}
+const dist2 = (a, b) => Math.hypot(a.x-b.x, a.y-b.y);
+const TIPS = [8,12,16,20], PIPS = [6,10,14,18];
+// ----- experimental: hand model in a Web Worker -----
+const WK_SRC = `
+let lm = null, lm2 = null;
+self.onmessage = async (e) => {
+  const m = e.data;
+  if (m.t === 'init'){
+    try{
+      const mod = await import(m.bundle);
+      const fs = await mod.FilesetResolver.forVisionTasks(m.wasm);
+      const mk = n => mod.HandLandmarker.createFromOptions(fs, {baseOptions:{modelAssetPath:m.model, delegate:m.delegate}, runningMode:'VIDEO', numHands:n,
+        minHandDetectionConfidence:0.3, minHandPresenceConfidence:0.3, minTrackingConfidence:0.3});
+      lm = await mk(1);                                   // one-hand model: fast (it does not keep searching for a second hand)
+      if (m.hands === 2){ try{ lm2 = await mk(2); }catch(err){ lm2 = null; } }   // two-hand model: used only while two hands are really there
+      postMessage({t:'ready', two:!!lm2});
+    }catch(err){ postMessage({t:'fail', e:String(err && err.message || err)}); }
+  } else if (m.t === 'frame' && lm){
+    const t0 = performance.now();
+    const L = (m.mode === 'B' && lm2) ? lm2 : lm;
+    let r; try{ r = L.detectForVideo(m.bmp, m.ts); }catch(err){ r = {landmarks:[]}; }
+    const inf = performance.now() - t0;
+    try{ m.bmp.close(); }catch(err){}
+    postMessage({t:'res', ts:m.ts, inf, mode:(m.mode === 'B' && lm2) ? 'B' : 'A', lms:(r.landmarks || [])});
+  }
+};`;
+let wkFirst = true, wkStall = 0, wkOffNow = false, wkUrl = null;
+let wk = null, wkOn = false, wkBusy = false, wkSent = 0, wkInfo = null, wkTwo = false, wkProbeN = 0, wkTwoAt = 0, wkHas2 = false, wkMode = 'A';
+function wkStop(){ nhConvPend = {}; wkNative = false; wkFirst = true; if (wkUrl){ try{ URL.revokeObjectURL(wkUrl); }catch(e){} wkUrl = null; } wkOn = false; wkBusy = false; wkTwo = false; wkProbeN = 0; if (wk){ try{ wk.terminate(); }catch(e){} wk = null; } }
+function wkOnRes(m){                                                  // a detection result from the worker thread or from the app's own hand model
+  wkBusy = false; wkFirst = false; wkStall = 0; D.ms += ((performance.now() - wkSent) - D.ms) * 0.2; if (m.inf !== undefined) D.inf += (m.inf - D.inf) * 0.2;
+  const tn = performance.now();
+  if (P.two && wkHas2 && m.mode === 'B'){                             // two hands present: stay on the two-hand model; otherwise fall back to the fast one-hand model
+    if ((m.lms || []).length >= 2){ wkTwo = true; wkTwoAt = tn; }
+    else if (wkTwo && tn - wkTwoAt > 1200) wkTwo = false;
+  }
+  if (wkInfo) applyDetect(m.lms || [], tn, wkInfo);
+}
+// ----- experimental: the hand model runs inside the APK itself (MediaPipe's Android library); the page only sends small pictures -----
+let wkNative = false, nhFail = 0, nhOff = false;
+async function nativeStart(d){
+  const r = await nativeCall('nh_init', {delegate:d, hands:P.two ? 2 : 1}, 40000);
+  if (!r.ok) throw new Error('native ' + d + ': ' + (typeof r.data === 'string' ? r.data : '无响应'));
+  wkHas2 = !!(r.data && r.data.two); wkNative = true; nhFail = 0; nhIn = 0; nhPace = 140;
+}
+const NH_DEPTH = 2;                                                  // pictures allowed on the way at once: 2 raised detections to 13 Hz but the graphics chip never rested and the screen fell to 31 fps
+let handSpd = 0, thermSt = 0, batT = 0, thermAt = 0;
+let nhPace = 140;                                                    // shortest time between two pictures sent to the app (ms): follows the screen's fps, shorter while the screen is smooth, longer when it starts to drop
+let nhIn = 0;                                                        // pictures sent to the app and not answered yet (two may be on the way, so the model never sits idle)
+// ----- shrinking the camera picture and turning it into JPEG text is done in a helper thread, so the screen thread is not held up (about 35 ms per look otherwise) -----
+const CONV_SRC = `
+let cv = null, cx = null;
+onmessage = async (e) => {
+  const m = e.data, t0 = performance.now();
+  try{
+    if (!cv || cv.width !== m.w || cv.height !== m.h){ cv = new OffscreenCanvas(m.w, m.h); cx = cv.getContext('2d'); }
+    cx.drawImage(m.bmp, 0, 0, m.w, m.h); try{ m.bmp.close(); }catch(err){}
+    let u, head = '';
+    if (m.raw){                                            // plain pixels (RGB): no JPEG step, which took 30-65 ms
+      const d = cx.getImageData(0, 0, m.w, m.h).data, n = m.w * m.h; u = new Uint8Array(n * 3);
+      for (let i = 0, j = 0, k = 0; i < n; i++, j += 4){ u[k++] = d[j]; u[k++] = d[j + 1]; u[k++] = d[j + 2]; }
+      head = 'R:' + m.w + ':' + m.h + ':';
+    } else {
+      const b = await cv.convertToBlob({type:'image/jpeg', quality:0.7}); u = new Uint8Array(await b.arrayBuffer());
+    }
+    let bin = '';
+    for (let i = 0; i < u.length; i += 0x8000) bin += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+    postMessage({id:m.id, jpg:head + btoa(bin), ms:performance.now() - t0});
+  }catch(err){ postMessage({id:m.id, err:String(err && err.message || err)}); }
+};`;
+let nhRaw = true;                                                    // send plain pixels to the app instead of JPEG (the app falls back by itself if it cannot read them)
+let nhConv = null, nhConvUrl = null, nhConvId = 0, nhConvPend = {}, nhConvOk = true, nhConvFail = 0;
+function convStart(){
+  try{
+    nhConvUrl = URL.createObjectURL(new Blob([CONV_SRC], {type:'text/javascript'}));
+    nhConv = new Worker(nhConvUrl);
+    nhConv.onmessage = e => { const f = nhConvPend[e.data.id]; delete nhConvPend[e.data.id]; if (f) f(e.data); };
+    nhConv.onerror = () => { nhConvOk = false; };
+  }catch(err){ nhConv = null; nhConvOk = false; }
+}
+function convGiveUp(why){ ERRLOG.add('conv: ' + why, 'native'); nhConvOk = false; showToast('无法在主线程外转换图像 (' + why + ') 改用原来的方式', 3500); }
+function nativeFrame(src, box, dW, dH, now, info, t0){                // returns false when this way is not possible (the caller then uses the old way)
+  if (!nhConv) convStart();
+  if (!nhConv || typeof OffscreenCanvas === 'undefined') return false;
+  wkBusy = true; wkSent = t0; wkInfo = info;
+  let mode = 'A';
+  if (P.two && wkHas2){ if (wkTwo) mode = 'B'; else if (++wkProbeN >= 8){ wkProbeN = 0; mode = 'B'; } }
+  wkMode = mode;
+  const id = ++nhConvId, tc = performance.now(), opt = {resizeWidth:dW, resizeHeight:dH, resizeQuality:'low'};
+  let pr; try{ pr = box ? createImageBitmap(src, box.x, box.y, box.w, box.h, opt) : createImageBitmap(src, opt); }catch(err){ wkBusy = false; convGiveUp('createImageBitmap'); return true; }
+  pr.then(bmp => {
+    pfAdd('dimg', performance.now() - tc);
+    nhConvPend[id] = m => {
+      if (!wkNative) return;
+      if (m.err || !m.jpg){ wkBusy = false; if (++nhConvFail >= 3) convGiveUp(String(m.err || '').slice(0, 40)); return; }
+      nhConvFail = 0; pfAdd('jpg', m.ms);
+      nativeSend(m.jpg, now, mode, info, t0);
+    };
+    nhConv.postMessage({id, bmp, w:dW, h:dH, raw:nhRaw}, [bmp]);
+  }).catch(() => { wkBusy = false; if (++nhConvFail >= 3) convGiveUp('bitmap'); });
+  return true;
+}
+function nativeDetect(now, mode, info, t0){
+  const tj = performance.now();
+  const jpg = detCv.toDataURL('image/jpeg', 0.7).slice(23);          // small picture as JPEG text (strip "data:image/jpeg;base64,")
+  pfAdd('jpg', performance.now() - tj);
+  nativeSend(jpg, now, mode, info, t0);
+}
+function nativeSend(jpg, now, mode, info, t0){
+  nhIn++; if (nhIn < NH_DEPTH) wkBusy = false;
+  nativeCall('nh_det', {jpg, ts:Math.round(now), mode}, 6000).then(r => {
+    nhIn = Math.max(0, nhIn - 1);
+    if (!wkNative) return;
+    if (r.ok && r.data && r.data.lms){ nhFail = 0; wkSent = t0; wkInfo = info; if (r.data.dec !== undefined) D.dec += (r.data.dec - D.dec) * 0.2; wkOnRes(r.data); }
+    else { wkBusy = false; if (nhRaw && ++nhFail >= 2){ nhRaw = false; nhFail = 0; showToast('无法发送原始图像，切回 JPEG', 3000); } else if (++nhFail >= 6){ nhOff = true; showToast('原生检测器不可用 (' + String(r.data || '').slice(0, 50) + ') 改用原来的方式', 5000); reinitHands(); } }
+  });
+}
+function wkStart(d){
+  return new Promise((res, rej) => {
+    let done = false;
+    const fail = m => { if (!done){ done = true; rej(new Error(m)); } };
+    try{
+      wkUrl = URL.createObjectURL(new Blob([WK_SRC], {type:'text/javascript'})); wk = new Worker(wkUrl);        // a classic worker: the model's loader needs importScripts
+    }catch(e){ fail('no worker'); return; }
+    const base = new URL(mpLocal ? 'mp/' : MP_CDN + '/', location.href).href.replace(/\/$/, '');
+    wk.onerror = e => fail('worker error ' + (e && e.message || ''));
+    wk.onmessage = e => {
+      const m = e.data;
+      if (m.t === 'ready'){ wkHas2 = !!m.two; if (!done){ done = true; res(); } }
+      else if (m.t === 'fail') fail(m.e);
+      else if (m.t === 'res') wkOnRes(m);
+    };
+    wk.postMessage({t:'init', bundle:base + '/vision_bundle.mjs', wasm:base + '/wasm',
+      model:mpLocal ? new URL('mp/hand_landmarker.task', location.href).href : MP_MODEL_CDN, delegate:d, hands:P.two ? 2 : 1});
+    setTimeout(() => fail('timeout'), 25000);
+  });
+}
+// ----- experimental: crop the camera picture around the hand so the model sees it bigger at the same cost -----
+let roiPrev = null, roiN = 0, lastHandSeen = 0;
+function roiBox(sw, sh){
+  let x0 = 9, y0 = 9, x1 = -9, y1 = -9, n = 0;
+  HANDS.forEach(h => { if (h.ok && h.lm){ n++; h.lm.forEach(p => { if (p.x < x0) x0 = p.x; if (p.x > x1) x1 = p.x; if (p.y < y0) y0 = p.y; if (p.y > y1) y1 = p.y; }); } });
+  if (!n){ roiPrev = null; roiN = 0; return null; }
+  // two hands wanted: look at the whole picture until BOTH are being tracked (that is how the second one gets found), then crop around both together
+  if (P.two){ if (n < 2){ roiPrev = null; roiN = 0; return null; } if (++roiN < 8) return null; }
+  const px0 = x0 * sw, px1 = x1 * sw, py0 = y0 * sh, py1 = y1 * sh, ext = Math.max(px1 - px0, py1 - py0);
+  if (P.two && ext * 1.5 > sh){ roiPrev = null; return null; }                  // the hands are too far apart for one crop: use the whole picture
+  const q = roiPrev;
+  if (q && px0 > q.x + q.w*0.12 && px1 < q.x + q.w*0.88 && py0 > q.y + q.h*0.12 && py1 < q.y + q.h*0.88 && ext > q.w * (P.two ? 0.3 : 0.25)) return q;   // hands still comfortably inside: keep the crop steady (the model tracks better)
+  let side = ext * (P.two ? 1.7 : 2.4); side = clamp(side, 0.6 * sh, sh);
+  const cx = (px0 + px1) / 2, cy = (py0 + py1) / 2;
+  roiPrev = {x:clamp(cx - side/2, 0, sw - side), y:clamp(cy - side/2, 0, sh - side), w:side, h:side};
+  return roiPrev;
+}
+function updateHands(now){
+  if (document.hidden) return;                         // app in the background: no camera work
+  if (!(landmarker || wkOn) || !S.cam || video.readyState < 2 || video.currentTime === lastVT) return;
+  if (wkBusy){
+    if (now - wkSent > (wkFirst ? 25000 : 6000)){        // the very first picture takes long (model + graphics start-up): wait much longer before calling it stuck
+      wkStall++; wkStop();
+      if (wkStall <= 2) showToast('独立线程变慢，正在重启 (' + wkStall + ')', 3000);
+      else { wkOffNow = true; showToast('独立线程多次卡住，改用普通方式直到重开应用（设置未改动）', 5000); }
+      reinitHands();
+    }
+    return;
+  }
+  detGap = wkOn ? (wkNative ? Math.max(RATE_MS[P.rate], nhPace) : RATE_MS[P.rate]) : Math.max(RATE_MS[P.rate], D.ms * 2.2);   // keep detection under ~45% of the frame budget
+  if (HANDS[0].ok || HANDS[1].ok) lastHandSeen = now;
+  else if (now - lastHandSeen > 2500) detGap = Math.max(detGap, 120);          // nobody is using the hands: look about 8 times a second to save battery and CPU (a hand is found again within a moment)
+  if (now - lastDet < detGap) return;
+  lastVT = video.currentTime; lastDet = now;
+  let src = video;
+  if (N.boosting){ if (N.drawnVT !== video.currentTime) boostFrame(); src = boostCv; }
+  const t0 = performance.now();
+  const sw = src.videoWidth || src.width || 640, sh = src.videoHeight || src.height || 360;
+  const box = P.roi ? roiBox(sw, sh) : null;
+  const bw = DRES[P.dres], dW = box ? Math.round(bw * 0.75) : bw, dH = box ? dW : Math.round(bw * sh / sw);
+  if (wkNative && P.nconv && nhConvOk && nativeFrame(src, box, dW, dH, now, {box, sw, sh}, t0)) return;       // picture shrunk and encoded in a helper thread
+  if (detCv.width !== dW) detCv.width = dW;
+  if (detCv.height !== dH) detCv.height = dH;
+  const tdi = performance.now();
+  if (box) dctx.drawImage(src, box.x, box.y, box.w, box.h, 0, 0, dW, dH); else dctx.drawImage(src, 0, 0, dW, dH);
+  pfAdd('dimg', performance.now() - tdi);
+  const info = {box, sw, sh};
+  if (wkOn){
+    wkBusy = true; wkSent = t0; wkInfo = info;
+    let mode = 'A';
+    if (P.two && wkHas2){ if (wkTwo) mode = 'B'; else if (++wkProbeN >= 8){ wkProbeN = 0; mode = 'B'; } }   // every 8th look uses the two-hand model to find a second hand
+    wkMode = mode;
+    if (wkNative){ nativeDetect(now, mode, info, t0); return; }
+    createImageBitmap(detCv).then(b => { if (wk) wk.postMessage({t:'frame', bmp:b, ts:now, mode}, [b]); else b.close(); }).catch(() => { wkBusy = false; });
+    return;
+  }
+  let mode = 'A';
+  if (lmTwo){ if (mainTwo) mode = 'B'; else if (++mainProbeN >= 8){ mainProbeN = 0; mode = 'B'; } }   // every 8th look asks the two-hand model whether a second hand is there
+  let r; try{ r = (mode === 'B' && lmTwo ? lmTwo : landmarker).detectForVideo(detCv, now); }catch(e){ return; }
+  D.ms += ((performance.now() - t0) - D.ms) * 0.2;
+  speedTest(performance.now() - t0);
+  const lmsNow = r.landmarks || [];
+  if (lmTwo && mode === 'B'){ if (lmsNow.length >= 2){ mainTwo = true; mainTwoAt = now; } else if (mainTwo && now - mainTwoAt > 1200) mainTwo = false; }
+  applyDetect(lmsNow, now, info);
+}
+function applyDetect(lmsRaw, now, info){
+  dN++;
+  if (lmsRaw.length && !N.handSeen){ N.handSeen = true; showToast('看到手了', 1500); }
+  let lms = lmsRaw;
+  if (info.box){                                       // landmarks are relative to the crop: map them back to the whole picture
+    const b = info.box, sw = info.sw, sh = info.sh;
+    lms = lmsRaw.map(l => l.map(p => ({x:(b.x + p.x * b.w) / sw, y:(b.y + p.y * b.h) / sh, z:p.z * b.w / sw})));
+  }
+  const slots = assignHands(lms, now);
+  HANDS.forEach((h, i) => {
+    h.n = lms.length;
+    if (slots[i]) processHand(h, slots[i], now);
+    else if (now - h.lastSeen > LOST_MS){ h.ok = false; h.lm = null; h.pinch = false; h.pinchRaw = false; h.fist = false; h.pp = null; h.pk = null; }
+  });
+  H = HANDS[0]; F = H.F;
+  // both hands pinching and moving apart / together: zoom
+  const A = HANDS[0], B = HANDS[1];
+  if (P.two && A.ok && B.ok && A.pinchRaw && B.pinchRaw && A.lm && B.lm){      // zoom always uses a real two-hand pinch
+    const dd = Math.max(0.05, Math.hypot(((A.lm[4].x + A.lm[8].x) - (B.lm[4].x + B.lm[8].x))/2*1.78, ((A.lm[4].y + A.lm[8].y) - (B.lm[4].y + B.lm[8].y))/2));
+    if (!ZC) ZC = {d0:dd};
+    else if (!ZM){ if (Math.abs(dd / ZC.d0 - 1) > 0.18) ZM = {d0:dd, k:1, b:null, t:null}; }
+    else ZM.k += (dd / ZM.d0 - ZM.k) * 0.4;
+  } else { ZC = null; ZM = null; }
+}
+// decide which tracked hand (slot 0 / 1) each detected hand belongs to
+function assignHands(lms, now){
+  const out = [null, null];
+  if (!lms.length) return out;
+  if (!P.two){ out[0] = lms[0]; return out; }
+  const alive = HANDS.map(h => !!(h.pp && h.ok && now - h.lastSeen < LOST_MS));
+  const dist = (l, h) => Math.hypot(l[9].x - h.pp.x, l[9].y - h.pp.y);
+  if (lms.length === 1){
+    const l = lms[0]; let sl = 0;
+    if (alive[0] && alive[1]) sl = dist(l, HANDS[1]) < dist(l, HANDS[0]) ? 1 : 0;
+    else if (alive[0]) sl = dist(l, HANDS[0]) < 0.35 ? 0 : 1;
+    else if (alive[1]) sl = dist(l, HANDS[1]) < 0.35 ? 1 : 0;
+    out[sl] = l; return out;
+  }
+  let a = lms[0], b = lms[1], t;
+  if (alive[0] && alive[1]){ if (dist(a, HANDS[0]) + dist(b, HANDS[1]) > dist(a, HANDS[1]) + dist(b, HANDS[0])){ t = a; a = b; b = t; } }
+  else if (alive[0]){ if (dist(b, HANDS[0]) < dist(a, HANDS[0])){ t = a; a = b; b = t; } }
+  else if (alive[1]){ if (dist(a, HANDS[1]) < dist(b, HANDS[1])){ t = a; a = b; b = t; } }
+  else if (a[9].x > b[9].x){ t = a; a = b; b = t; }
+  out[0] = a; out[1] = b; return out;
+}
+// the original single-hand pipeline, run once per hand (H / F are swapped to that hand)
+// poke: index finger out, the other three folded; pushing it toward the camera makes the hand look bigger (and the fingertip closer) -> press
+function updatePoke(h, lm, now, pointing){
+  const pk = h.pk || (h.pk = {base:null, t:now, on:false, peak:0, prog:0});
+  const palm = dist2(lm[0], lm[9]) || 1e-3;
+  let depth = Math.log(palm) - 0.6 * (lm[8].z - lm[0].z) / palm;
+  if (P.sel === 3 && P.airD === 0) depth = -depth;        // air touch: reaching forward toward the UI = hand moving away from the camera on your face
+  if (!pointing){ pk.on = false; pk.base = depth; pk.t = now; pk.prog = 0; return false; }
+  if (pk.base === null){ pk.base = depth; pk.t = now; }
+  const th = POKE_TH[P.pokeS] * (P.sel === 3 ? 1.6 : 1);
+  pk.prog = pk.on ? 1 : Math.max(0, Math.min(1, (depth - pk.base) / th));
+  if (!pk.on){
+    const dt = Math.min(0.5, (now - pk.t) / 1000); pk.t = now;
+    if (depth - pk.base > th){ pk.on = true; pk.peak = depth; }
+    else pk.base += (depth - pk.base) * Math.min(1, dt / 0.6);      // slow changes (whole arm moving) are not a poke
+  } else {
+    if (depth > pk.peak) pk.peak = depth;
+    if (depth - pk.base < th * 0.45) pk.on = false;                 // finger pulled back
+  }
+  return pk.on;
+}
+// the landmarks of one look wander by 1-3% of the picture, which is enough to push a pinch or a fist across its threshold and back: every look is smoothed first and the gesture maths runs on that copy
+function smoothLm(h, lm, now, gs){
+  let s = h.SL;
+  if (!s || s.n !== lm.length){
+    s = h.SL = {n:lm.length, p:lm.map(() => ({x:0, y:0, z:0})), f:lm.map(() => [new OneEuro(), new OneEuro(), new OneEuro()])};
+  }
+  for (let i = 0; i < lm.length; i++){
+    const q = lm[i], p = s.p[i], f = s.f[i];
+    p.x = f[0].filter(q.x, now, gs[0], gs[1]);
+    p.y = f[1].filter(q.y, now, gs[0], gs[1]);
+    p.z = f[2].filter(q.z || 0, now, gs[0], gs[1]);
+  }
+  return s.p;
+}
+function processHand(h, lmRaw, now){
+  H = h; F = h.F;
+  const gs = GEST[P.gest], pn = PINCH_SETS[P.pinch], need = gs[0];
+  const sm = SMOOTH[P.smooth];
+  const fresh = !H.ok;
+  if (fresh){ F.x.reset(); F.y.reset(); F.px.reset(); F.py.reset(); h.SL = null; h.pdP = 0; h.pdF = 0; }   // a hand that just came back is not the same pose as before
+  const lm = smoothLm(h, lmRaw, now, [gs[1], gs[2]]);
+  H.pp = {x:lm[9].x, y:lm[9].y};
+  H.ok = true; H.lastSeen = now; H.lm = lm;
+
+  // fist = all four fingertips folded closer to the wrist than their middle joints (four to switch on, two to switch off, and the same answer a few looks in a row)
+  let curled = 0;
+  for (let i = 0; i < 4; i++) if (dist2(lm[TIPS[i]], lm[0]) < dist2(lm[PIPS[i]], lm[0]) * 0.95) curled++;
+  if (H.fist ? curled <= 2 : curled >= 4) H.pdF = Math.min(9, H.pdF + 1);
+  else if (curled < 4 && curled > 2) H.pdF = 0;                      // in between: let it settle, no change
+  if (H.pdF >= need){ H.fist = !H.fist; H.pdF = 0; }
+
+  // palm centre (the pointer while making a fist)
+  H.ptx = F.px.filter((lm[9].x*2-1) * PT.fx, now, sm[0], sm[1]);
+  H.pty = F.py.filter(-(lm[9].y*2-1) * PT.fy, now, sm[0], sm[1]);
+
+  // pointer: index fingertip (default) or the midpoint between thumb and index tips
+  const rx = (P.ptr === 0 ? lm[8].x*2-1 : (lm[4].x + lm[8].x) - 1) * PT.fx;
+  const ry = (P.ptr === 0 ? -(lm[8].y*2-1) : -((lm[4].y + lm[8].y) - 1)) * PT.fy;
+  const nx = F.x.filter(rx, now, sm[0], sm[1]), ny = F.y.filter(ry, now, sm[0], sm[1]);
+  // palm size measured both ways (wrist→middle knuckle, index→pinky knuckle scaled to that length) so the reading does not change when the hand turns;
+  // the thumb-index gap is measured in 3D so two fingers that only look close in the picture (one of them nearer the camera) are not taken for a pinch
+  const palm = ((dist2(lm[0], lm[9]) + dist2(lm[5], lm[17]) / 0.78) * 0.5) || 1e-3;
+  const ratio = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y, (lm[4].z - lm[8].z) * 0.6) / palm;   // (the 0.6 says how much the depth reading counts: depth is noisy, so it only helps, never decides alone)
+  if (fresh){ H.tx = H.x = nx; H.ty = H.y = ny; H.px = H.ptx; H.py = H.pty; }
+
+  let raw = H.pinchRaw;                                          // a real thumb-index pinch (always tracked: two-hand zoom needs it)
+  if (H.fist) raw = false;
+  else if (raw ? ratio > pn[1] : ratio < pn[0]) H.pdP = Math.min(9, H.pdP + 1);   // hysteresis as before, plus the same reading a few looks in a row
+  else H.pdP = 0;
+  if (H.pdP >= need){ raw = !raw; H.pdP = 0; }
+  H.pinchRaw = raw;
+  const pointing = !H.fist && dist2(lm[8], lm[0]) > dist2(lm[6], lm[0]) * 1.15 &&
+    dist2(lm[12], lm[0]) < dist2(lm[10], lm[0]) * 1.08 && dist2(lm[16], lm[0]) < dist2(lm[14], lm[0]) * 1.08 && dist2(lm[20], lm[0]) < dist2(lm[18], lm[0]) * 1.08;
+  const air = P.sel === 3;
+  const idxOut = !H.fist && !raw && dist2(lm[8], lm[0]) > dist2(lm[6], lm[0]) * 1.1;      // air touch: just an extended index finger, other fingers may be relaxed
+  const pokeOn = updatePoke(H, lm, now, P.sel !== 0 && (air ? idxOut : pointing));
+  const was = H.pinch;
+  // air touch: a real thumb-index pinch also works, but only to drag a bar / resize grip (so a stray pinch never presses buttons)
+  const pinch = ((P.sel === 0 || P.sel === 2) && raw) || (P.sel !== 0 && pokeOn) || (P.sel === 3 && raw && (H.onBar || H.pinch));
+  const arming = air && H.pk && H.pk.prog > 0.4;                // fingertip is nearly at the surface: freeze the cursor so the push does not shift it
+
+  if (pinch && !was && !(air && H.arm)) H.a = {nx, ny, cx:H.tx, cy:H.ty};          // remember where the cursor was when the pinch began
+  if (air && arming && !H.arm) H.a = {nx, ny, cx:H.tx, cy:H.ty};
+  H.arm = arming;
+  if ((pinch || arming) && H.a){                                            // while pinching: only follow the hand's movement
+    H.tx = H.a.cx + (nx - H.a.nx); H.ty = H.a.cy + (ny - H.a.ny);
+  } else if (ratio > HOLD_R || pointing || air){                       // fingers apart (or pointing): follow normally
+    H.tx = nx; H.ty = ny;
+  }                                                             // fingers closing: hold still so small targets don't slip away
+  H.pinch = pinch;
+  H.q = {r:ratio, c:curled, pp:H.pdP, pf:H.pdF};                  // numbers the HUD shows, so the thresholds can be tuned against a real hand
+}
+
+/* ---------- 3D hand skeleton + pinch ray (one set per hand) ---------- */
+const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const jointMat = new THREE.PointsMaterial({color:0xe6e8ef, size:0.018, sizeAttenuation:true, fog:false});
+const boneMat = new THREE.LineBasicMaterial({color:0xcfd3de, fog:false});
+const tipGeo = new THREE.SphereGeometry(0.016, 8, 6);
+const rayGeo = new THREE.CylinderGeometry(0.0025, 0.0025, 1, 4, 1);
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _d = new THREE.Vector3(), UP = new THREE.Vector3(0,1,0);
+function placeBone(mesh, a, b){
+  mesh.position.copy(a).add(b).multiplyScalar(0.5);
+  _d.subVectors(b, a); const len = _d.length() || 1e-4;
+  mesh.scale.set(1, len, 1);
+  mesh.quaternion.setFromUnitVectors(UP, _d.multiplyScalar(1/len));
+}
+const FILL_V = (CONN.length * 6 + 21 * 8 * 3 + 4 * 3);          // ribbon (2 triangles) per bone + an 8-sided disc per joint + 4 palm triangles
+const PALM_TRI = [[0,1,5],[0,5,9],[0,9,13],[0,13,17]];
+const RAD_K = [0.26, 0.17,0.14,0.12,0.105, 0.17,0.125,0.11,0.095, 0.18,0.13,0.115,0.10, 0.17,0.125,0.11,0.095, 0.15,0.11,0.095,0.085];   // joint radius as a fraction of palm length
+const DC = Array.from({length:9}, (_, i) => [Math.cos(i * Math.PI / 4), Math.sin(i * Math.PI / 4)]);
+// outline only: a glowing line that follows the edge of the hand (no filled body)
+const OUT_CH = [[1,2,3,4],[5,6,7,8],[9,10,11,12],[13,14,15,16],[17,18,19,20]];
+const _op = Array.from({length:90}, () => ({x:0, y:0, z:0}));
+function fillHand(mesh, hs, lw, palm){
+  const side = {x: hs[17].x - hs[5].x, y: hs[17].y - hs[5].y};            // which way the little finger lies
+  let n = 0; const z = hs[0].z;
+  const add = (x, y) => { const q = _op[n++]; q.x = x; q.y = y; q.z = z; };
+  const d2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const curl = [false, false, false, false, false];
+  let nc = 0;
+  for (let c = 1; c < 5; c++){ const ch = OUT_CH[c]; if (d2(hs[ch[3]], hs[0]) < d2(hs[ch[1]], hs[0]) * 1.02){ curl[c] = true; nc++; } }
+  if (nc >= 3){                                                             // fist: one rounded blob (convex hull of the joints)
+    const pts = [];
+    for (let k = 0; k < 21; k++){ const r = palm * RAD_K[k] * 0.55; for (let i = 0; i < 8; i++) pts.push([hs[k].x + DC[i][0]*r, hs[k].y + DC[i][1]*r]); }
+    pts.sort((u, v) => u[0] - v[0] || u[1] - v[1]);
+    const cr = (o, a, b) => (a[0]-o[0])*(b[1]-o[1]) - (a[1]-o[1])*(b[0]-o[0]);
+    const lo = [], up = [];
+    for (const q of pts){ while (lo.length >= 2 && cr(lo[lo.length-2], lo[lo.length-1], q) <= 0) lo.pop(); lo.push(q); }
+    for (let i = pts.length - 1; i >= 0; i--){ const q = pts[i]; while (up.length >= 2 && cr(up[up.length-2], up[up.length-1], q) <= 0) up.pop(); up.push(q); }
+    lo.pop(); up.pop();
+    const hull = lo.concat(up);
+    for (const q of hull){ if (n < 88) add(q[0], q[1]); }
+    if (hull.length) add(hull[0][0], hull[0][1]);
+  } else {
+  add(hs[0].x, hs[0].y);
+  for (let c = 0; c < 5; c++){
+    const ch = OUT_CH[c], m = [];
+    const pos = [];
+    for (let i = 0; i < 4; i++){                                           // a bent finger is drawn as a short straight stub so the line never folds over itself
+      const a0 = hs[ch[i]];
+      if (curl[c]){ const b0 = hs[ch[0]], t0 = hs[ch[3]], f = i / 3 * 0.8; pos.push({x: b0.x + (t0.x - b0.x)*f, y: b0.y + (t0.y - b0.y)*f}); }
+      else if (c > 0 && i === 0){ const q0 = hs[ch[1]]; pos.push({x: a0.x + (q0.x - a0.x)*0.4, y: a0.y + (q0.y - a0.y)*0.4}); }   // the skin between fingers starts a little above the knuckle
+      else pos.push(a0);
+    }
+    for (let i = 0; i < 4; i++){
+      const p = pos[i], q = pos[Math.min(3, i + 1)], o = pos[Math.max(0, i - 1)];
+      let dx = q.x - o.x, dy = q.y - o.y; const L = Math.hypot(dx, dy) || 1; dx /= L; dy /= L;
+      let nx = -dy, ny = dx; if (nx * side.x + ny * side.y < 0){ nx = -nx; ny = -ny; }   // nx,ny points to the little-finger side
+      m.push({p, nx, ny, dx, dy, r: palm * RAD_K[ch[i]] * 0.55});
+    }
+    for (let i = 0; i < 4; i++){ const e = m[i]; add(e.p.x - e.nx*e.r, e.p.y - e.ny*e.r); }   // up the thumb-side edge
+    const t = m[3];
+    for (let a = 1; a <= 3; a++){ const an = a * Math.PI / 4; const cx = Math.cos(an), sx = Math.sin(an);   // round fingertip
+      add(t.p.x + (-t.nx*cx + t.dx*sx) * t.r, t.p.y + (-t.ny*cx + t.dy*sx) * t.r); }
+    for (let i = 3; i >= 0; i--){ const e = m[i]; add(e.p.x + e.nx*e.r, e.p.y + e.ny*e.r); }  // down the other edge
+    if (c === 4){ const e = m[0]; add(e.p.x + e.nx*e.r*1.2, e.p.y + e.ny*e.r*1.2); }
+  }
+  add(hs[0].x, hs[0].y);
+  }
+  const a = mesh.geometry.attributes.position.array; let o = 0;
+  for (let i = 0; i < n - 1; i++){
+    const p0 = _op[Math.max(0, i - 1)], p1 = _op[i], p2 = _op[i + 1], p3 = _op[Math.min(n - 1, i + 2)];
+    let ax = p2.x - p0.x, ay = p2.y - p0.y, bx = p3.x - p1.x, by = p3.y - p1.y;
+    let la = Math.hypot(ax, ay) || 1, lb = Math.hypot(bx, by) || 1;
+    const ax2 = -ay/la*lw*palm, ay2 = ax/la*lw*palm, bx2 = -by/lb*lw*palm, by2 = bx/lb*lw*palm;
+    const z0 = p1.z;
+    a[o++]=p1.x+ax2; a[o++]=p1.y+ay2; a[o++]=z0;  a[o++]=p1.x-ax2; a[o++]=p1.y-ay2; a[o++]=z0;  a[o++]=p2.x+bx2; a[o++]=p2.y+by2; a[o++]=z0;
+    a[o++]=p2.x+bx2; a[o++]=p2.y+by2; a[o++]=z0;  a[o++]=p1.x-ax2; a[o++]=p1.y-ay2; a[o++]=z0;  a[o++]=p2.x-bx2; a[o++]=p2.y-by2; a[o++]=z0;
+  }
+  mesh.geometry.attributes.position.needsUpdate = true;
+  mesh.geometry.setDrawRange(0, o / 3);
+}
+const OL_N = 448;
+const GRP_W = [0.130, 0.125, 0.130, 0.125, 0.105];      // finger thickness (fraction of palm length), one value per finger so the edge stays smooth
+const _ol = Array.from({length:21}, () => ({x:0, y:0}));
+function drawOutline(v, hs, D, flat, col, glow, ppu){
+  const tp = performance.now(); drawOutlineIn(v, hs, D, flat, col, glow, ppu); pfAdd('outline', performance.now() - tp);
+}
+function drawOutlineIn(v, hs, D, flat, col, glow, ppu){
+  const tn = performance.now(); if (tn - (v.olAt || 0) < 33) return;          // the picture is redrawn at most about 30 times a second (canvas work is costly on a phone)
+  for (let k = 0; k < 21; k++){ const q = _ol[k], z = flat ? D : Math.max(0.2, -hs[k].z); q.x = hs[k].x * D / z; q.y = hs[k].y * D / z; }
+  const palm = Math.hypot(_ol[0].x - _ol[9].x, _ol[0].y - _ol[9].y) || 0.05;
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  for (const q of _ol){ if (q.x < x0) x0 = q.x; if (q.x > x1) x1 = q.x; if (q.y < y0) y0 = q.y; if (q.y > y1) y1 = q.y; }
+  const mg = palm * 0.45, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, S = Math.max(x1 - x0, y1 - y0) + mg * 2;
+  // same drawing as last time (hand still, same colour): keep the old picture, no canvas work and no upload
+  const sig = col + glow;
+  if (v.olPrev && v.olSig === sig){
+    let moved = 0;
+    for (let k = 0; k < 21; k++){ const q = _ol[k], o = v.olPrev[k]; const d = Math.abs(q.x - o.x) + Math.abs(q.y - o.y); if (d > moved) moved = d; }
+    if (moved < palm * 0.012 && Math.abs(S - v.olS) < palm * 0.02) return;
+  }
+  v.olAt = tn; v.olSig = sig; v.olS = S;
+  if (!v.olPrev) v.olPrev = _ol.map(() => ({x:0, y:0}));
+  for (let k = 0; k < 21; k++){ v.olPrev[k].x = _ol[k].x; v.olPrev[k].y = _ol[k].y; }
+  // canvas size follows how big the hand looks on screen (a small hand does not need a big picture)
+  const want = Math.max(192, Math.min(448, Math.round(S * ppu * 0.85 / 32) * 32));
+  if (Math.abs(want - (v.olN || 0)) >= 64 || !v.olN){ v.olN = want; v.olC.width = want; v.olC.height = want; }
+  const N = v.olN, K = N / S;
+  const X = q => (q.x - cx) * K + N / 2, Y = q => N / 2 - (q.y - cy) * K;
+  const c = v.olX; c.clearRect(0, 0, N, N); c.lineCap = c.lineJoin = 'round';
+  const lw = Math.max(1.8, palm * 0.022 * K);                                  // edge thickness in canvas pixels
+  const pass = (extra, comp, colr, blur) => {
+    c.globalCompositeOperation = comp; c.strokeStyle = c.fillStyle = colr; c.shadowColor = glow; c.shadowBlur = blur;
+    c.beginPath(); c.moveTo(X(_ol[0]), Y(_ol[0])); for (const i of [1, 5, 9, 13, 17]) c.lineTo(X(_ol[i]), Y(_ol[i])); c.closePath();
+    c.lineWidth = Math.max(1, palm * 0.17 * K + extra); c.fill(); c.stroke();   // the palm outline is pushed outward a bit: the skin extends beyond the joint points
+    for (let k = 0; k < CONN.length; k++){
+      const a = CONN[k][0], b = CONN[k][1], w = palm * GRP_W[Math.floor((Math.max(a, b) - 1) / 4)] * 0.80 * 2 * K;
+      c.lineWidth = Math.max(1, w + extra); c.beginPath(); c.moveTo(X(_ol[a]), Y(_ol[a])); c.lineTo(X(_ol[b]), Y(_ol[b])); c.stroke();
+    }
+  };
+  if (glow) pass(lw * 4, 'source-over', glow, 0);                           // pale halo = a wider copy underneath (cheaper than shadowBlur)
+  pass(lw * 2, 'source-over', col, 0);
+  pass(0, 'destination-out', '#000', 0);
+  c.globalCompositeOperation = 'source-over';
+  v.olT.needsUpdate = true;
+  v.olM.position.set(cx, cy, -D); v.olM.scale.set(S, S, 1); v.olM.visible = true;
+}
+function makeViz(){
+  const g = new THREE.Group(); g.visible = false; camera.add(g);
+  const pts = new THREE.Points(new THREE.BufferGeometry(), jointMat);
+  pts.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(63), 3)); pts.frustumCulled = false; g.add(pts);
+  const lines = new THREE.LineSegments(new THREE.BufferGeometry(), boneMat);
+  lines.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(CONN.length*6), 3)); lines.frustumCulled = false; g.add(lines);
+  const tipMat = new THREE.MeshBasicMaterial({color:0xffffff, fog:false});
+  const tA = new THREE.Mesh(tipGeo, tipMat), tB = new THREE.Mesh(tipGeo, tipMat); g.add(tA); g.add(tB);
+  const mkFill = (op, add) => { const gm = new THREE.BufferGeometry(); gm.setAttribute('position', new THREE.BufferAttribute(new Float32Array(FILL_V*3), 3));
+    const m = new THREE.Mesh(gm, new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, opacity:op, depthTest:false, depthWrite:false, side:THREE.DoubleSide, fog:false, blending:add ? THREE.AdditiveBlending : THREE.NormalBlending}));
+    m.frustumCulled = false; m.renderOrder = 997; g.add(m); return m; };
+  const fillA = mkFill(0.95, false), fillB = mkFill(0.22, true);       // body of the hand + a wider soft glow around it
+  // outline picture: the hand silhouette (bones as thick rounded strokes) is drawn on a small canvas, the inside is erased, only the edge remains
+  const olC = document.createElement('canvas'); olC.width = olC.height = 320;
+  const olT = new THREE.CanvasTexture(olC); olT.minFilter = THREE.LinearFilter; olT.generateMipmaps = false;
+  const olM = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({map:olT, transparent:true, depthTest:false, depthWrite:false, fog:false}));
+  olM.frustumCulled = false; olM.renderOrder = 997; olM.visible = false; g.add(olM);
+  fillA.visible = fillB.visible = false;
+  const rm = new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, opacity:0.55, depthTest:false, fog:false});
+  const rb = new THREE.Mesh(rayGeo, rm); rb.renderOrder = 998; rb.visible = false; scene.add(rb);
+  return {g, pts, lines, fillA, fillB, olC, olT, olM, olX:olC.getContext('2d'), tipMat, tA, tB, rm, rb, hs:Array.from({length:21}, () => new THREE.Vector3()), init:false};
+}
+const VIZ = [makeViz(), makeViz()];
+function updateHandViz(i){
+  const v = VIZ[i], h = HANDS[i], cur = CURS[i];
+  if (!h.ok || !h.lm){ v.g.visible = false; v.olM.visible = false; v.rb.visible = false; v.init = false; return; }
+  v.g.visible = true;
+  const tNow = performance.now(), vdt = Math.min(0.1, (tNow - (v.t || tNow)) / 1000 || 0.016); v.t = tNow;
+  const flat = camOn();                                                   // with the camera picture on: draw the hand flat ON the picture so it lies over the real hand in both eyes
+  const kxy = 1 - Math.exp(-vdt / (flat ? 0.012 : 0.05)), kz = 1 - Math.exp(-vdt / 0.14);
+  const hs = v.hs, tH = Math.tan(THREE.MathUtils.degToRad(camera.fov/2)), asp = camera.aspect, D = PANEL_R * 0.97;
+  if (!v.mx){ v.mx = new Float32Array(21); v.my = new Float32Array(21); v.vx = new Float32Array(21); v.vy = new Float32Array(21); v.tMeas = 0; v.lastLm = null; }
+  if (h.lm !== v.lastLm){                                                // a new detection arrived: measure it and how fast each point is moving
+    const dtm = (tNow - v.tMeas) / 1000, okv = v.tMeas > 0 && dtm > 0.008 && dtm < 0.35 && v.init;
+    for (let k = 0; k < 21; k++){
+      const l = h.lm[k], dep = flat ? D : Math.min(2, Math.max(0.5, HAND_D + l.z*2.5));
+      const mx = (l.x*2-1) * tH * asp * dep * PT.fx, my = -(l.y*2-1) * tH * dep * PT.fy;
+      if (okv){ v.vx[k] = v.vx[k]*0.4 + ((mx - v.mx[k]) / dtm)*0.6; v.vy[k] = v.vy[k]*0.4 + ((my - v.my[k]) / dtm)*0.6; } else { v.vx[k] = 0; v.vy[k] = 0; }
+      v.mx[k] = mx; v.my[k] = my;
+    }
+    v.palmM = Math.hypot(v.mx[0] - v.mx[9], v.my[0] - v.my[9]) || 0.2;
+    v.spd = (v.spd || 0) * 0.6 + (Math.hypot(v.vx[9], v.vy[9]) / v.palmM) * 0.4;      // how fast the palm moves, in palm sizes per second
+    v.lastLm = h.lm; v.tMeas = tNow;
+  }
+  const lead = Math.min(0.30, (tNow - v.tMeas) / 1000 + Math.max(0.05, Math.min(0.2, DET.ms / 1000 * 0.9)));   // the result describes the hand as it was one detection ago: look ahead by about that much          // draw where the hand probably is NOW (detections arrive late), not where it was
+  for (let k = 0; k < 21; k++){
+    const l = h.lm[k];
+    const depth = flat ? D : Math.min(2, Math.max(0.5, HAND_D + l.z*2.5));
+    let ex = v.vx[k] * lead, ey = v.vy[k] * lead; const em = Math.hypot(ex, ey), el = (v.palmM || 0.2) * 1.1;
+    if (em > el){ ex *= el / em; ey *= el / em; }                           // never run further ahead than about one palm (no overshoot on a sudden stop)
+    const tx = v.mx[k] + ex, ty = v.my[k] + ey, tz = -depth;
+    if (!v.init) hs[k].set(tx, ty, tz);
+    else { hs[k].x += (tx - hs[k].x)*kxy; hs[k].y += (ty - hs[k].y)*kxy; hs[k].z += (tz - hs[k].z)*(flat ? 1 : kz); }
+  }
+  v.init = true;
+  const jp = v.pts.geometry.attributes.position.array, bp = v.lines.geometry.attributes.position.array;
+  for (let k = 0; k < 21; k++){ jp[k*3] = hs[k].x; jp[k*3+1] = hs[k].y; jp[k*3+2] = hs[k].z; }
+  for (let k = 0; k < CONN.length; k++){ const p = hs[CONN[k][0]], q = hs[CONN[k][1]], o = k*6; bp[o] = p.x; bp[o+1] = p.y; bp[o+2] = p.z; bp[o+3] = q.x; bp[o+4] = q.y; bp[o+5] = q.z; }
+  v.pts.geometry.attributes.position.needsUpdate = true; v.lines.geometry.attributes.position.needsUpdate = true;
+  v.pts.visible = v.lines.visible = P.hv !== 1;
+  v.olM.visible = P.hv !== 0;
+  if (P.hv !== 0) drawOutline(v, hs, D, flat, h.pinch ? '#39e08a' : (h.fist ? '#4f8cff' : '#ffffff'), h.pinch ? '#39e08a' : (h.fist ? '#4f8cff' : '#a8d4ff'), innerHeight * renderer.getPixelRatio() / (2 * tH * D));
+  v.tA.position.copy(hs[4]); v.tB.position.copy(hs[8]);
+  v.tA.visible = v.tB.visible = P.hv !== 1;                                  // outline mode: no balls on the fingertips and no laser line (the ring cursor marks the fingertip)
+  const col = h.pinch ? 0x39e08a : (h.fist ? 0x4f8cff : 0xffffff);
+  v.tipMat.color.set(col); v.rm.color.set(col); v.fillA.material.color.set(col); v.fillB.material.color.set(h.pinch ? 0x39e08a : (h.fist ? 0x4f8cff : 0xa8d4ff));
+  if (h.fist) _a.copy(hs[9]); else _a.copy(hs[4]).add(hs[8]).multiplyScalar(0.5);
+  v.g.localToWorld(_a);
+  _b.copy(cur.position);
+  placeBone(v.rb, _a, _b);
+  v.rb.visible = cur.visible && P.hv !== 1;
+}
+
+/* ---------- interaction: hand / gaze dwell / tap ---------- */
+const ray = new THREE.Raycaster();
+let cursor = new THREE.Mesh(new THREE.RingGeometry(0.019, 0.034, 28),
+  new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, opacity:0.95, side:THREE.DoubleSide, depthTest:false, depthWrite:false, fog:false}));
+cursor.renderOrder = 999; scene.add(cursor);
+const cursor2 = new THREE.Mesh(new THREE.RingGeometry(0.019, 0.034, 28),
+  new THREE.MeshBasicMaterial({color:0xffffff, transparent:true, opacity:0.95, side:THREE.DoubleSide, depthTest:false, depthWrite:false, fog:false}));
+cursor2.renderOrder = 999; cursor2.visible = false; scene.add(cursor2);
+const CURS = [cursor, cursor2];
+let hoverKey = null, hoverT = 0, wasPinch = false, wasFist = false, cool = 0, tap = null, grab = null, sw = null, hovUI = null;
+const CTX = [0, 1].map(() => ({grab:null, sw:null, wasPinch:false, wasFist:false, hoverKey:null, hoverT:0, cool:0}));   // per-hand interaction state
+const hoverReqs = [], hovObjs = [];
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (N.swallow){ N.swallow = false; return; }
+  tap = {x:e.clientX/innerWidth*2-1, y:-(e.clientY/innerHeight)*2+1};
+});
+
+const _dir = new THREE.Vector3(), Yaxis = new THREE.Vector3(0,1,0);
+function rayYawY(R){
+  _dir.copy(ray.ray.direction).applyAxisAngle(Yaxis, -heading.rotation.y);
+  const hl = Math.hypot(_dir.x, _dir.z) || 1e-3;
+  return {yaw:Math.atan2(_dir.x, -_dir.z), y:_dir.y / hl * R};
+}
+function startGrab(kind, target, type){
+  const isWin = typeof target === 'object';
+  const R = isWin ? WIN_R : (target === 'dock' ? DOCK_R : PANEL_R), r = rayYawY(R);
+  grab = {kind, target, type, rayYaw:r.yaw, rayY:r.y, R};
+  if (isWin){ grab.yaw0 = target.pivot.rotation.y; grab.y0 = target.ui.mesh.position.y; grab.s0 = target.s; }
+  else if (target === 'panel'){ grab.yaw0 = panelPivot.rotation.y; grab.y0 = panelPivot.position.y; grab.s0 = S.pscale; }
+  else { grab.yaw0 = dockPivot.rotation.y; grab.y0 = dock.mesh.position.y; }
+}
+const _AL = [];                                  // reused every call: no new array per frame
+function activeList(){
+  const l = _AL; l.length = 0;
+  if (panel.mesh.visible) l.push(panel.mesh);
+  l.push(dock.mesh);
+  for (let i = 0; i < wins.length; i++) if (wins[i].ui.mesh.visible) l.push(wins[i].ui.mesh);
+  if (S.mode === 'shoot'){ for (let i = 0; i < targets.length; i++) l.push(targets[i]); }
+  else if (S.mode === 'gallery'){ for (let i = 0; i < galleryItems.length; i++) l.push(galleryItems[i]); }
+  return l;
+}
+function interactOne(now, dt, hi){
+  const gazeOn = P.gaze === 1 || (P.gaze === 2 && S.stereo);
+  let p = null, click = false, dwell = false, pinchDown = false, fistDown = false;
+  if (hi === 0 && tap){ p = S.stereo ? {x:0, y:0} : tap; click = true; tap = null; }
+  else if (H.ok){ p = H.fist ? {x:H.px, y:H.py} : H; pinchDown = H.pinch && !wasPinch; fistDown = H.fist && !wasFist; click = pinchDown; }
+  else if (gazeOn && hi === 0 && !HANDS[1].ok){ p = {x:0, y:0}; dwell = true; }
+  const pinching = H.ok && H.pinch, fisting = H.ok && H.fist;
+  wasPinch = pinching; wasFist = fisting;
+
+  if (!p){                      // nothing is pointing (no hand, centre cursor off): hide the cursor and clear hover
+    if (sw && sw.kind === 'touch') sw.reg.touch.up(sw.cx, sw.cy);
+    grab = null; sw = null; cursor.visible = false; hoverKey = null; hoverT = 0; H.onBar = false;
+    return;
+  }
+  cursor.visible = true;
+  ray.setFromCamera(p, camera);
+
+  // --- dragging the panel / dock, or resizing the panel ---
+  if (grab){
+    let alive;
+    if (grab.kind === 'sticky'){
+      if (!pinching) grab.armed = true;                    // the poke that picked it up has ended
+      alive = !(grab.armed && pinchDown);                  // the next poke drops it
+      if (!alive) cool = now + 400;                        // ...and must not also press whatever is under the cursor
+    } else alive = grab.kind === 'fist' ? fisting : pinching;
+    const gw = typeof grab.target === 'object';
+    const gu = gw ? grab.target.ui : (grab.target === 'dock' ? dock : panel);
+    if (!alive){
+      grab = null;
+    } else {
+      const r = rayYawY(grab.R);
+      const kg = P.gs ? 1 - Math.exp(-dt / GS_T[P.gs]) : 1; if (!grab.sm) grab.sm = {};
+      const sm = (key, target, init) => { if (grab.sm[key] === undefined) grab.sm[key] = init; grab.sm[key] += (target - grab.sm[key]) * kg; return grab.sm[key]; };   // the dragged panel glides after the hand instead of jumping with every detection
+      if (gw){
+        const wn = grab.target;
+        if (grab.type === 'resize'){
+          const w0 = wn.d.w/520*grab.s0, h0 = wn.d.h/520*grab.s0, dx = (r.yaw - grab.rayYaw)*grab.R, dy = r.y - grab.rayY;
+          wn.s = sm('s', clamp(grab.s0 * (1 + 0.5*(dx/(w0/2) - dy/(h0/2))), 0.5, 2.5), grab.s0); wn.ui.mesh.scale.setScalar(wn.s);
+        } else {
+          wn.pivot.rotation.y = sm('yaw', grab.yaw0 - (r.yaw - grab.rayYaw), grab.yaw0);
+          wn.ui.mesh.position.y = sm('y', clamp(grab.y0 + (r.y - grab.rayY), -1, 1), grab.y0);
+        }
+      } else if (grab.type === 'resize'){
+        const w0 = BASE_W*grab.s0, h0 = BASE_H*grab.s0;
+        const dx = (r.yaw - grab.rayYaw)*grab.R, dy = r.y - grab.rayY;
+        S.pscale = sm('s', clamp(grab.s0 * (1 + 0.5*(dx/(w0/2) - dy/(h0/2))), PS_MIN, PS_MAX), grab.s0);
+      } else if (grab.target === 'panel'){
+        panelPivot.rotation.y = sm('yaw', grab.yaw0 - (r.yaw - grab.rayYaw), grab.yaw0);
+        panelPivot.position.y = sm('y', clamp(grab.y0 + (r.y - grab.rayY), -0.5, 1.0), grab.y0);
+      } else {
+        dockPivot.rotation.y = sm('yaw', grab.yaw0 - (r.yaw - grab.rayYaw), grab.yaw0);
+        dock.mesh.position.y = sm('y', clamp(grab.y0 + (r.y - grab.rayY), -1.1, 0.5), grab.y0);
+      }
+      const hid = grab.type === 'resize' ? 'resize' : (grab.target === 'dock' ? 'dockbg' : 'grab');
+      H.onBar = true;
+      hoverReqs.push({ui:gu, h:hid, pr:hid});
+      ray.ray.at(grab.R, cursor.position);
+      cursor.material.color.set(0x39e08a); cursor.scale.setScalar(1);
+      return;
+    }
+  }
+
+  if (sw){
+    if (!pinching){
+      const q = sw; sw = null;
+      if (q.kind === 'touch') q.reg.touch.up(q.cx, q.cy);
+      if (q.kind === 'press' && !q.cancel && q.reg && q.reg.fn && now > cool){ cool = now + 350; q.reg.fn(); }   // select on release
+    } else if (sw.kind === 'press'){
+      const dx = p.x - sw.x0, dy = p.y - sw.y0;
+      if (sw.ui === panel && !sw.paged && Math.abs(dx) > 0.22 && Math.abs(dx) > Math.abs(dy)*1.3){
+        sw.paged = true; sw.cancel = true; S.page += dx < 0 ? 1 : -1; panel.dirty = true;                       // swipe = flip page
+      } else if (Math.hypot(dx, dy) > 0.3) sw.cancel = true;
+    } else if (sw.kind === 'touch'){                      // pinch held on a web page: follow the finger so the page scrolls
+      const th = ray.intersectObject(sw.ui.mesh, false)[0];
+      if (th){ sw.cx = th.uv.x * sw.ui.W; sw.cy = (1 - th.uv.y) * sw.ui.H; sw.reg.touch.move(sw.cx, sw.cy); }
+    } else if (sw.kind === 'look'){
+      const k = THREE.MathUtils.degToRad(camera.fov) / 2 * 1.5;
+      v360.yaw = sw.yaw0 - (p.x - sw.x0) * k * camera.aspect;
+      v360.pitch = clamp(sw.pitch0 + (p.y - sw.y0) * k, -1.4, 1.4);
+    }
+  }
+  const list = activeList();
+  const hit = ray.intersectObjects(list, false)[0];
+  const obj = hit ? hit.object : null;
+  const ui = obj && obj.userData.ui ? obj.userData.ui : null;
+  const reg = ui ? ui.at(hit.uv) : null;
+  H.onBar = !!(reg && (reg.id === 'grab' || reg.id === 'resize' || reg.id === 'dockbg'));
+
+  if (ui && reg) hoverReqs.push({ui, h:reg.id, pr:pinching ? reg.id : null});
+  if (obj && !ui) hovObjs.push(obj);
+
+  // a fist closed anywhere over the panel or dock grabs it
+  if (fistDown && ui) startGrab('fist', ui === dock ? 'dock' : (ui.win || 'panel'), 'move');
+
+  const fn = ui ? (reg && reg.fn) : (obj && obj.userData.onClick);
+  const key = (obj && (ui ? (reg && reg.fn ? obj.id + ':' + reg.id : null) : String(obj.id))) || null;
+  if (dwell){
+    if (key && key === hoverKey) hoverT += dt; else hoverT = 0;
+    if (key && hoverT > 1.0){ click = true; hoverT = 0; }
+  } else hoverT = 0;
+  hoverKey = key;
+
+  if (click && now > cool && !grab){
+    // a poke on a drag bar / resize grip picks it up and it keeps following the hand until the next poke (no need to keep the finger pushed forward)
+    const gk = (H.pk && H.pk.on && (P.sel === 1 || P.sel === 2) && !H.pinchRaw) ? 'sticky' : 'pinch';
+    if (pinchDown && ui === panel && reg && reg.id === 'grab') startGrab(gk, 'panel', 'move');
+    else if (pinchDown && ui === panel && reg && reg.id === 'resize') startGrab(gk, 'panel', 'resize');
+    else if (pinchDown && ui === dock && reg && reg.id === 'dockbg') startGrab(gk, 'dock', 'move');
+    else if (pinchDown && ui && ui.win && reg && (reg.id === 'grab' || reg.id === 'resize')) startGrab(gk, ui.win, reg.id === 'grab' ? 'move' : 'resize');
+    else if (ui && reg && reg.touch){
+      const cx = hit.uv.x * ui.W, cy = (1 - hit.uv.y) * ui.H, tr = reg.touch;
+      if (pinchDown) sw = {kind:'touch', ui, reg, cx, cy};
+      else cool = now + 350;                              // screen tap / gaze dwell: a quick tap
+      tr.down(cx, cy);
+      if (!pinchDown) setTimeout(() => tr.up(cx, cy), 70);
+    }
+    else if (fn){
+      if (pinchDown && ui) sw = {kind:'press', ui, reg, x0:p.x, y0:p.y, cancel:false};       // pinch: decide on release (tap vs swipe)
+      else { cool = now + 350; fn(); }
+    }
+  }
+  if (pinchDown && !sw && !grab){
+    if (ui === panel && !reg) sw = {kind:'press', ui, reg:null, x0:p.x, y0:p.y, cancel:false};
+    else if (S.mode === 'v360' && !obj) sw = {kind:'look', x0:p.x, y0:p.y, yaw0:v360.yaw, pitch0:v360.pitch};
+  }
+
+  if (hit) cursor.position.copy(hit.point).addScaledVector(ray.ray.direction, -0.03);
+  else ray.ray.at(PANEL_R, cursor.position);
+  cursor.material.color.set(H.ok ? (H.pinch ? 0x39e08a : (H.fist ? 0x4f8cff : 0xffffff)) : 0xffd24a);
+  const ap = (P.sel === 3 && H.ok && !H.fist && H.pk) ? H.pk.prog : 0;      // air touch: the dot shrinks and turns green as the fingertip meets the surface
+  if (ap > 0 && !H.pinch) cursor.material.color.setRGB(1 - 0.78*ap, 1 - 0.1*ap, 1 - 0.6*ap);
+  cursor.scale.setScalar((1 + hoverT*2) * (H.pinch ? 0.8 : 1.35 - 0.5*ap));
+  camera.getWorldQuaternion(cursor.quaternion);                          // the ring always faces the viewer
+}
+
+const NEWCTX = () => ({grab:null, sw:null, wasPinch:false, wasFist:false, hoverKey:null, hoverT:0, cool:0});
+function applyHover(){
+  hovUI = null;
+  allUIs().forEach(u => {
+    let h = null, pr = null;
+    for (const q of hoverReqs){ if (q.ui !== u) continue; if (h === null || (q.pr && !pr)){ h = q.h; pr = q.pr; } }
+    if (h && !hovUI) hovUI = u;
+    if (u.hover !== h || u.press !== pr){ u.hover = h; u.press = pr; u.dirty = true; }
+  });
+  activeList().forEach(o => {
+    if (o.userData.ui) return;
+    const sc = hovObjs.includes(o) ? 1.12 : 1;
+    o.scale.x += (sc - o.scale.x)*0.3; o.scale.y = o.scale.z = o.scale.x;
+  });
+}
+function interact(now, dt){
+  hoverReqs.length = 0; hovObjs.length = 0;
+  if (ZM){                                  // two-hand zoom: whatever the cursor was over (window / dock / panel), else the panel or the 360 view
+    const z = ZM;
+    if (z.b === null){
+      z.t = hovUI || (S.mode === 'v360' ? 'fov' : (S.mode === 'cinema' ? 'cin' : (panel.mesh.visible ? panel : null)));
+      z.b = z.t === 'fov' ? v360.fov : z.t === 'cin' ? cin.s : z.t === panel ? S.pscale : (z.t ? z.t.mesh.scale.x : 1);
+    }
+    if (z.t === 'fov') v360.fov = clamp(z.b / z.k, 25, 100);
+    else if (z.t === 'cin'){ cin.s = clamp(z.b * z.k, 0.55, 1.8); applyCinemaLayout(); }
+    else if (z.t === panel) S.pscale = clamp(z.b * z.k, PS_MIN, PS_MAX);
+    else if (z.t){
+      const ns = clamp(z.b * z.k, z.t === dock ? 0.6 : 0.5, z.t === dock ? 2.2 : 2.5);
+      z.t.mesh.scale.setScalar(ns); if (z.t.win) z.t.win.s = ns;
+    }
+    for (let i = 0; i < 2; i++){ CTX[i] = NEWCTX(); CURS[i].visible = false; CTX[i].wasPinch = true; }
+    applyHover();
+    return;
+  }
+  for (let i = 0; i < 2; i++){
+    H = HANDS[i]; F = H.F; cursor = CURS[i];
+    ({grab, sw, wasPinch, wasFist, hoverKey, hoverT, cool} = CTX[i]);
+    if (i === 1 && !H.ok){ cursor.visible = false; CTX[1] = NEWCTX(); continue; }
+    interactOne(now, dt, i);
+    const cx = CTX[i]; cx.grab = grab; cx.sw = sw; cx.wasPinch = wasPinch; cx.wasFist = wasFist; cx.hoverKey = hoverKey; cx.hoverT = hoverT; cx.cool = cool;
+  }
+  H = HANDS[0]; F = H.F; cursor = CURS[0];
+  applyHover();
+}
+
+/* ---------- loop ---------- */
+function resize(){
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = (S.stereo ? w/2 : w) / h;
+  camera.fov = baseFov(); if (S.mode === 'v360') v360.fov = camera.fov;
+  camera.updateProjectionMatrix();
+  hud.style.display = (P.hud && !S.stereo) ? 'block' : 'none';
+}
+// crop the camera picture to the viewport shape instead of stretching it
+function fitBackground(aspect){
+  const tex = scene.background;
+  if (!tex || !tex.isTexture) return;
+  const el = tex === boostTex ? boostCv : video;
+  const va = (el.videoWidth || el.width || 16) / (el.videoHeight || el.height || 9);
+  let rx = 1, ry = 1;
+  if (aspect < va) rx = aspect / va; else ry = va / aspect;
+  tex.repeat.set(rx, ry); tex.offset.set((1 - rx)/2, (1 - ry)/2);
+  PT.fx = 1 / rx; PT.fy = 1 / ry;      // the picture is cropped to the view: the hand (and cursor) must be mapped inside the same crop or they drift away from the real hand
+}
+const LENS_K = [[0, 0], [0.10, 0.02], [0.18, 0.05], [0.28, 0.10]];
+let lensRT = null, lensMesh = null, lensCam = null, lensScene = null;
+function lensSetup(){
+  const sz = renderer.getDrawingBufferSize(new THREE.Vector2()), rw = Math.max(64, Math.round(sz.x / 2)), rh = Math.max(64, Math.round(sz.y));
+  if (!lensRT || lensRT.width !== rw || lensRT.height !== rh){
+    if (lensRT) lensRT.dispose();
+    lensRT = new THREE.WebGLRenderTarget(rw, rh, {minFilter:THREE.LinearFilter, magFilter:THREE.LinearFilter, format:THREE.RGBAFormat, depthBuffer:true, stencilBuffer:false});
+  }
+  if (!lensMesh){
+    lensCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1); lensScene = new THREE.Scene();
+    lensMesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+      uniforms:{tex:{value:null}, c:{value:new THREE.Vector2(0.5, 0.5)}, a:{value:1}, k1:{value:0}, k2:{value:0}, zm:{value:1}},
+      vertexShader:'varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader:'uniform sampler2D tex; uniform vec2 c; uniform float a, k1, k2, zm; varying vec2 vUv;\n' +
+        'void main(){ vec2 v = (vUv - c) * 2.0 * vec2(a, 1.0); float r2 = dot(v, v); float f = (1.0 + k1*r2 + k2*r2*r2) * zm;\n' +
+        'vec2 uv = 0.5 + (v * f) / (2.0 * vec2(a, 1.0));\n' +
+        'if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0){ gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n' +
+        'gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }',
+      depthTest:false, depthWrite:false}));
+    lensScene.add(lensMesh);
+  }
+}
+// each eye is drawn to a texture first, then warped (barrel) so that it looks straight again through the VR box lens
+function renderLensEye(eyeCam, left, w, h){
+  const k = LENS_K[P.lens], m = lensMesh.material.uniforms;
+  renderer.setScissorTest(false); renderer.setRenderTarget(lensRT); renderer.clear(); renderer.render(scene, eyeCam); renderer.setRenderTarget(null);
+  m.tex.value = lensRT.texture; m.a.value = (w/2) / h; m.k1.value = k[0]; m.k2.value = k[1]; m.zm.value = 1 / (1 + k[0] + k[1]);
+  m.c.value.set(0.5 + (left ? S.sep : -S.sep), 0.5);
+  renderer.setScissorTest(true);
+  renderer.setViewport(left ? 0 : w/2, 0, w/2, h); renderer.setScissor(left ? 0 : w/2, 0, w/2, h);
+  renderer.render(lensScene, lensCam);
+}
+function render(){
+  const w = innerWidth, h = innerHeight;
+  fitBackground(camera.aspect);
+  if (S.stereo){
+    camera.focus = PANEL_R;   // menus sit at zero parallax (identical in both eyes) = no double vision on them
+    camera.updateMatrixWorld(); stereo.eyeSep = S.ipd; stereo.update(camera);
+    if (P.lens > 0){ lensSetup(); renderLensEye(stereo.cameraL, true, w, h); renderLensEye(stereo.cameraR, false, w, h); renderer.setScissorTest(false); return; }
+    // each eye's picture is moved toward the middle so its centre sits in front of the lens (phone screen halves are wider apart than your eyes)
+    const d = Math.round(S.sep * w/2);
+    renderer.setScissorTest(false); renderer.clear();      // wipe everything first: pixels outside the shifted eye pictures must never show an old frame
+    renderer.setScissorTest(true);
+    renderer.setViewport(d, 0, w/2, h); renderer.setScissor(0, 0, w/2, h); renderer.render(scene, stereo.cameraL);
+    renderer.setViewport(w/2 - d, 0, w/2, h); renderer.setScissor(w/2, 0, w/2, h); renderer.render(scene, stereo.cameraR);
+    renderer.setScissorTest(false);
+  } else {
+    renderer.setViewport(0, 0, w, h); renderer.render(scene, camera);
+  }
+}
+let last = 0, fpsN = 0, fpsT = 0, lowT = 0, lastRenderT = 0, upT = 0, lastQ = 0, lastRaise = 0, dN = 0;
+const _vf = new THREE.Vector3(), _vw = new THREE.Vector3();
+let errN = 0, errMsg = '';
+const PF = {};                                                       // where the time of a frame goes (smoothed, ms) - shown on the HUD
+function pfAdd(k, t){ PF[k] = (PF[k] || 0) * 0.92 + t * 0.08; }
+function sf(fn, a, b){ const t0 = performance.now(); try{ fn(a, b); pfAdd(fn.name || 'fn', performance.now() - t0); }catch(e){ errN++; errMsg = (fn.name || 'fn') + ': ' + (e && e.message || e); ERRLOG.add(errMsg, 'sf'); if (errN === 1) showToast('程序出错：' + errMsg.slice(0, 60), 4000); } }
+function frame(now){
+  requestAnimationFrame(frame);
+  const t0 = performance.now();
+  try{ frameBody(now); }catch(e){ errN++; errMsg = 'frame: ' + (e && e.message || e); ERRLOG.add(errMsg, 'frame'); }
+  pfAdd('total', performance.now() - t0);
+}
+function frameBody(now){
+  if (!bootT0){ bootT0 = now; try{ localStorage.setItem('pxr_boot', JSON.stringify({n:bootPrev + 1, t:Date.now()})); }catch(e){} if (SAFE) showToast('安全模式：应用多次启动不稳定，已临时关闭原生检测器/辅助线程（可在设置里自己打开）', 6000); }
+  else if (bootT0 > 0 && now - bootT0 > 15000){ bootT0 = -1; try{ localStorage.setItem('pxr_boot', JSON.stringify({n:0, t:Date.now()})); }catch(e){} }      // stayed up: the start counts as good
+  const dt = Math.min((now - last)/1000, 0.1); last = now;
+  if (N.webOpen && !N.webFloat) return;                 // the browser overlay covers the scene: pause the 3D work
+  updateHead(dt);
+  camera.quaternion.copy(devUse); camera.position.copy(headPos); camera.updateMatrixWorld(true);
+  updateVignette(dt);
+  updateLight(now);
+  if (N.boosting && S.mr && video.currentTime !== N.drawnVT) boostFrame();
+  sf(updateHands, now);
+  objTick(now);
+  easeCursor(dt);
+  sf(interact, now, dt);
+  syncPanelGeo();
+  sf(updateHandViz, 0); sf(updateHandViz, 1);
+  if (toast.mesh.visible){
+    if (now > N.msgUntil) toast.mesh.visible = false;
+    else toast.mesh.position.set(0, dock.mesh.position.y + 0.24, -DOCK_R + 0.02);
+  }
+  camera.getWorldDirection(_vf);
+  wins.forEach(w => {                                   // windows far outside the view are not redrawn (saves work with many windows open)
+    w.ui.mesh.getWorldPosition(_vw).sub(camera.position).normalize();
+    w.inView = _vf.dot(_vw) > 0.3;
+  });
+  wins.forEach(w => {
+    if (!w.ui.mesh.visible || !w.inView) return;
+    if (w.tick && now - w.lt > w.tick){ w.lt = now; w.ui.dirty = true; }
+    if (w.vmat && videoTex && !w.vmat.map){ w.vmat.map = videoTex; w.vmat.color.set(0xffffff); w.vmat.needsUpdate = true; w.ui.dirty = true; }
+  });
+  if (NB.open && NB.cv && winOpen('nweb')){
+    const nw = wins.find(v => v.type === 'nweb'), seen = (nw && nw.inView) || cin.src === 'web';
+    const ms = seen ? Math.round(1000 / WEBFPS[P.webfps]) : 500;               // not looking at the browser: a few pictures per second are enough
+    if (ms !== NB.fpsSent){ NB.fpsSent = ms; NB.gap = ms; nativePost('nb_fps', {ms}); }
+    pollNweb(now);
+  }
+  if (cin.src === 'web' && !winOpen('nweb')){ cinUseVideo(); wins.forEach(w => { w.ui.dirty = true; }); }
+  if (ptMesh.visible) updatePtSize();
+  if (S.mode === 'v360'){
+    v360g.rotation.set(v360.pitch, v360.base + v360.yaw, 0);
+    if (Math.abs(camera.fov - v360.fov) > 0.05){ camera.fov = v360.fov; camera.updateProjectionMatrix(); }
+  }
+  for (let i = -3; i < wins.length; i++){
+    const u = i === -3 ? panel : (i === -2 ? dock : (i === -1 ? toast : wins[i].ui));
+    if (u.dirty && u.mesh.visible && (!u.win || u.win.inView !== false) && now - (u.lastDraw || 0) > 90){ u.lastDraw = now; const tu = performance.now(); u.redraw(); pfAdd('ui', performance.now() - tu); }
+  }
+
+  if (S.mode === 'shoot'){
+    spawnAcc += dt; if (spawnAcc > 1.1){ spawnAcc = 0; spawnTarget(); }
+    targets.slice().forEach(t => { if (now - t.userData.born > 7000) popTarget(t); });
+  } else if (S.mode === 'gallery'){
+    galleryItems.forEach(m => { m.rotation.y += dt*m.userData.spd; m.rotation.x += dt*0.3*m.userData.spd; });
+  }
+  const capF = (P.pri && wkOn && (HANDS[0].ok || HANDS[1].ok)) ? PRI_FPS[P.pri] : 0;     // hands in view: draw fewer pictures so the graphics chip has time left for the hand model
+  if (!capF || now - lastRenderT >= 1000 / capF - 4){ lastRenderT = now; objPlace(); sf(render); }
+  if (now - winChk > 2000){ winChk = now; saveWins(); }
+
+  fpsN++; fpsT += dt;
+  if (fpsT > 0.5){
+    hud.textContent = !P.hud ? '' : (P.hud === 1 ? hudBrief(fpsN/fpsT) : VERSION + (NATIVE.ok ? '-apk' : '') + ' | ' + Math.round(fpsN/fpsT) + ' fps | hand: ' + (H.ok ? (H.fist ? 'fist' : (H.pinch ? 'pinch' : 'ok')) : 'none') + ' (' + delegate + (wkOn ? (wkNative ? '+原生' : '+独立线程') + (P.two && wkHas2 ? (wkTwo ? ' 双手' : ' 单手') : '') : '') + (P.roi ? '+roi' : '') + ', det ' + D.ms.toFixed(0) + (wkOn ? ' (模型 ' + D.inf.toFixed(0) + (wkNative ? ' +解码 ' + D.dec.toFixed(0) + ' 每 ' + nhPace : '') + ')' : '') + 'ms/' + D.hz.toFixed(1) + 'Hz 实测)\nmode: ' + S.mode + ' | q: ' + QNAMES[S.qi] + ' | ui x' + S.pscale.toFixed(2) + '\nlight ' + Math.round(N.lum) + ' x' + N.gain.toFixed(1) + (N.torchOn ? ' | torch' : '') + (gotOrient ? '' : ' | no gyro') + (ZM ? ' | 缩放' : '') + (HANDS[1].ok ? ' | 双手' : '') + '\nJS 每帧耗时 ' + (PF.total || 0).toFixed(1) + 'ms | 绘制 ' + (PF.render || 0).toFixed(1) + ' | 手 ' + (PF.updateHandViz || 0).toFixed(1) + '  | 检测 ' + (PF.updateHands || 0).toFixed(1) + ' | UI ' + (PF.ui || 0).toFixed(1) + ' | 手速 ' + handSpd.toFixed(2) + (H.q ? ' | 捏合比 ' + H.q.r.toFixed(2) + '(' + PINCH_SETS[P.pinch][0] + '-' + PINCH_SETS[P.pinch][1] + ') 弯指 ' + H.q.c + ' 确认 ' + Math.max(H.q.pp, H.q.pf) + '/' + GEST[P.gest][0] + ' ' + GEST_N[P.gest] : '') + (batT ? ' | 电池 ' + batT.toFixed(1) + '°C' + (thermSt ? ' 发热等级 ' + thermSt : '') : '') + (OBJ.on ? '\n识别 ' + (OBJ.list.length ? objSummary() + ' (' + (OBJ.inf || 0).toFixed(0) + 'ms)' : '无') : '') + '\n双手： ' + (P.two ? '开' : '关') + ' | 看到手 ' + (H.ok ? (H.n || 0) : 0) + (delegate === '-' ? '\n正在加载手部模型…' : '') + (delegate === 'fail' ? '\n手部模型加载失败：' + initErr.slice(0, 90) : '') + (errN ? '\n⚠ error x' + errN + ' ' + errMsg.slice(0, 70) : '') + (SAFE ? '\n⚠ 安全模式' : ''));
+    const fpsNow = fpsN/fpsT;
+    handSpd = Math.max(HANDS[0].ok ? (VIZ[0].spd || 0) : 0, HANDS[1].ok ? (VIZ[1].spd || 0) : 0);
+    if (wkNative){
+      let lo = handSpd < 0.15 ? 170 : (handSpd < 0.5 ? 100 : 80);                // a still hand needs fewer looks; a fast hand needs many
+      if (thermSt >= 2) lo += 50;                                                  // the phone says it is getting hot: look less often
+      if (fpsNow < 44) nhPace = Math.min(220, nhPace + 15);
+      else if (fpsNow >= 50) nhPace = Math.max(lo, nhPace - (handSpd >= 0.5 ? 12 : 4));    // (the screen with a hand in view runs at 50-55 fps, so 55 was never reached)
+      if (nhPace < lo) nhPace = lo;
+      if (now - thermAt > 4000){ thermAt = now; nativeCall('nh_therm', {}, 3000).then(r => { if (r.ok && r.data){ batT = r.data.bat || 0; thermSt = r.data.st || 0; } }); }
+    }
+    D.hz = dN / fpsT; dN = 0;                                                      // detections per second that really happened
+    const nowMs = performance.now();
+    if (fpsNow < 20 && S.qi > (S.stereo ? 1 : 0) && S.cam !== undefined){
+      lowT += 0.5; upT = 0;
+      if (lowT >= 2.5){
+        const recent = nowMs - lastRaise < 60000;                                   // we raised the quality a moment ago and it was too much: stay one step lower from now on
+        const before = S.qi; S.qi--; if (recent) qiCap = S.qi; else if (qiCap === null) qiCap = before;
+        applyQuality(); savePrefs(); invalidateUI(); lowT = 0; lastQ = nowMs;
+      }
+    } else {
+      lowT = 0;
+      if (qiCap !== null && S.qi < qiCap && fpsNow >= 55 && nowMs - lastQ > 10000){      // smooth for a long time: climb one step back up
+        upT += 0.5;
+        if (upT >= 10){ S.qi++; upT = 0; lastQ = lastRaise = nowMs; if (S.qi >= qiCap) qiCap = null; applyQuality(); savePrefs(); invalidateUI(); }
+      } else upT = 0;
+    }
+    fpsN = 0; fpsT = 0;
+  }
+}
+
+/* ---------- start ---------- */
+addEventListener('resize', resize);
+
+// browser overlay buttons
+$('wgo').onclick = () => openWeb($('wurl').value);
+$('wurl').addEventListener('keydown', e => { if (e.key === 'Enter') openWeb($('wurl').value); });
+$('wh').onclick = () => { if (N.webUrl) $('wframe').src = N.webUrl; };
+$('wx').onclick = () => { window.open($('wurl').value || N.webUrl, '_blank', 'noopener'); };
+$('wc').onclick = closeWeb;
+$('wf').onclick = () => {
+  N.webFloat = (N.webFloat + 1) % 3;
+  $('web').classList.toggle('fl1', N.webFloat === 1); $('web').classList.toggle('fl2', N.webFloat === 2);
+};
+document.addEventListener('pointerdown', () => { if (N.pendingFn) N.swallow = true; }, true);
+document.addEventListener('click', () => {
+  if (!N.pendingFn) return;
+  const fn = N.pendingFn; N.pendingFn = null; N.swallow = false; fn();
+}, true);
+
+// a real touch right after a hand-triggered launch lets Chrome follow the Android link
+document.addEventListener('pointerdown', () => {
+  if (!N.pending) return;
+  const u = N.pending; N.pending = null; N.swallow = true;
+  setTimeout(() => { N.swallow = false; }, 80);
+  window.location.href = u;
+}, true);
+
+// coming back from another app: restart the camera and screen lock
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState === 'hidden') saveWins();
+  if (document.visibilityState !== 'visible' || !S.cam) return;
+  try{ if (N.track && N.track.readyState === 'ended') await initCamera(); else await video.play(); }catch(e){}
+  try{ if (navigator.wakeLock) await navigator.wakeLock.request('screen'); }catch(e){}
+});
+$('go').onclick = async () => {
+  $('msg').textContent = '正在启动...';
+  try{ if (DeviceOrientationEvent.requestPermission) await DeviceOrientationEvent.requestPermission(); }catch(e){}
+  addEventListener('deviceorientation', onOrient, true);
+  try{ if (window.DeviceMotionEvent && DeviceMotionEvent.requestPermission) await DeviceMotionEvent.requestPermission(); }catch(e){}
+  addEventListener('devicemotion', onMotion, true);
+  try{ await document.documentElement.requestFullscreen(); await screen.orientation.lock('landscape'); }catch(e){}
+  try{ if (navigator.wakeLock) await navigator.wakeLock.request('screen'); }catch(e){}
+  await initCamera();
+  initHands();
+  nativeInit();
+  $('start').remove();
+  groups.shoot.visible = false; groups.gallery.visible = false; panel.mesh.visible = true;
+  applyQuality(); recenterHeading(); drawScore(); invalidateUI();
+  restoreWins();
+  requestAnimationFrame(frame);
+};
+</script>
+</body>
+</html>

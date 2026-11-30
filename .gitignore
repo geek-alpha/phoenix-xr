@@ -1,0 +1,11 @@
+.gradle/
+build/
+local.properties
+*.iml
+*.bak-*
+*.log
+fatal.txt
+_*.jpg
+*.png
+
+__pycache__/

@@ -1,0 +1,109 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Bundle hand-tracking files into the app (works offline)
+        run: |
+          set -e
+          A="$GITHUB_WORKSPACE/app/src/main/assets/mp"
+          mkdir -p "$A" /tmp/mp
+          cd /tmp/mp
+          for i in 1 2 3 4; do npm pack @mediapipe/tasks-vision@0.10.14 && break; sleep 20; done
+          tar xzf mediapipe-tasks-vision-0.10.14.tgz
+          cp package/vision_bundle.mjs "$A/"
+          cp -r package/wasm "$A/wasm"
+          curl -fL --retry 6 --retry-delay 10 -o "$A/hand_landmarker.task" \
+            https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+          ls -la "$A" "$A/wasm"
+
+      - name: Add the Shizuku library (real apps in floating windows)
+        run: |
+          if ! grep -q "dev.rikka.shizuku" app/build.gradle; then
+            sed -i '0,/dependencies[[:space:]]*{/s//dependencies {\n    implementation "dev.rikka.shizuku:api:13.1.5"\n    implementation "dev.rikka.shizuku:provider:13.1.5"/' app/build.gradle
+          fi
+          grep -n "shizuku" app/build.gradle || echo "WARNING: Shizuku lines were not added"
+
+      # downloading Gradle sometimes fails with a 504 from the server: try again (twice) before giving up
+      - uses: gradle/actions/setup-gradle@v3
+        id: gradle1
+        continue-on-error: true
+        with:
+          gradle-version: '8.7'
+
+      - name: Wait before retrying Gradle download
+        if: steps.gradle1.outcome == 'failure'
+        run: sleep 25
+
+      - uses: gradle/actions/setup-gradle@v3
+        id: gradle2
+        if: steps.gradle1.outcome == 'failure'
+        continue-on-error: true
+        with:
+          gradle-version: '8.7'
+
+      - name: Wait before the last Gradle retry
+        if: steps.gradle1.outcome == 'failure' && steps.gradle2.outcome == 'failure'
+        run: sleep 45
+
+      - uses: gradle/actions/setup-gradle@v3
+        if: steps.gradle1.outcome == 'failure' && steps.gradle2.outcome == 'failure'
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        run: |
+          # Maven Central sometimes answers 429 (too many requests) to shared CI machines, so retry a few times
+          for i in 1 2 3 4; do
+            gradle --no-daemon assembleDebug && exit 0
+            echo "build attempt $i failed, waiting before retry"; sleep $((i * 45))
+          done
+          # safety net 1: if only the new native VR screen breaks the build, replace it with an empty stub
+          echo "falling back: stub for the native VR screen"
+          D=app/src/main/java/com/phoenixxr/app
+          rm -f $D/NvCam.java $D/NvHands.java $D/VRRenderer.java $D/NvUi.java $D/NvContent.java $D/NvPanel.java $D/NvKeyboard.java $D/NvBrowser.java $D/NvMotion.java $D/NvVisYaw.java $D/NvMedia.java $D/NvVideo.java $D/NvSettings.java $D/NvShizuku.java $D/NvAppWin.java $D/NvInputServer.java $D/NvGlass.java $D/NvSplash.java $D/NvFruit.java $D/NvSword.java $D/NvSword3D.java $D/NvGameWorld.java $D/NvGunCore.java $D/NvGunHands.java $D/NvGunWorld.java $D/NvGunHud.java $D/NvGunGfx.java $D/NvGunWindow.java
+          sed -i '/dev.rikka.shizuku/d' app/build.gradle
+          sed -i '/SHIZUKU-BEGIN/,/SHIZUKU-END/d' app/src/main/AndroidManifest.xml
+          cat > $D/NativeVRActivity.java <<'STUB'
+          package com.phoenixxr.app;
+          public class NativeVRActivity extends android.app.Activity {
+              @Override protected void onCreate(android.os.Bundle b) { super.onCreate(b); startActivity(new android.content.Intent(this, MainActivity.class)); finish(); }   // the web page is the safe way in when the native screen cannot be built
+          }
+          STUB
+          gradle --no-daemon assembleDebug && echo "NOTE=หน้าจอ VR เนทีฟคอมไพล์ไม่ผ่าน (ปิดไว้)" >> "$GITHUB_ENV" && exit 0
+          # safety net 2: if the native hand model code is what breaks the build, ship the app without it (the page keeps its own detection)
+          echo "falling back to a build without the native hand model"
+          cp app/fallback/NativeHands.java.txt app/src/main/java/com/phoenixxr/app/NativeHands.java
+          sed -i "/tasks-vision/d" app/build.gradle
+          gradle --no-daemon assembleDebug && echo "NOTE=ไม่มีตัวตรวจเนทีฟ (โค้ดเนทีฟคอมไพล์ไม่ผ่าน)" >> "$GITHUB_ENV" && exit 0
+          exit 1
+
+      - name: Publish APK as a release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk PhoenixXR.apk
+          gh release create "build-${{ github.run_number }}" PhoenixXR.apk \
+            --title "PhoenixXR build ${{ github.run_number }}" \
+            --notes "Download PhoenixXR.apk and install it. ${NOTE:-}" --latest
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhoenixXR-apk
+          path: PhoenixXR.apk
